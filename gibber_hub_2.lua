@@ -1,5 +1,5 @@
--- GIBBER HUB 2 v2.5 for universe 10517010270 (place 105979395375371). Potassium.
-local HUB_VERSION="2.5"
+-- GIBBER HUB 2 v2.6 for universe 10517010270 (place 105979395375371). Potassium.
+local HUB_VERSION="2.6"
 if game.GameId~=10517010270 then warn("GIBBER HUB: wrong game") return end
 if not game:IsLoaded() then game.Loaded:Wait() end
 local hubGlobal=getgenv()
@@ -246,7 +246,7 @@ local function scan(tbl,path,depth)
             else
                 local id=idOf(v)
                 local kind=id and kindOf(p)
-                if kind and not Known[id] then Known[id]={Name=p:sub(2),Kind=kind} end
+                if kind and not Known[id] then Known[id]={Name=p:sub(2),Kind=kind,Mob=p:find("/Mobs/",1,true)~=nil} end
             end
         end
     end
@@ -547,6 +547,9 @@ end
 local function isAttack(entry)
     local k=Known[entry.Id]
     if k and k.Kind~="Skill" then return true end
+    -- A mob's listed moves (Onigiri, MonkeyTwo, Cleaver...) don't send the
+    -- server's swing signal; count them so they can be learned from hits.
+    if k and k.Mob then return true end
     return swungNear(entry.Model,entry.Start)
 end
 local function facing(attacker,victim,minDot)
@@ -808,7 +811,7 @@ local function onAnimation(model,track)
     if not impacts then return end
     -- Learned moves that are not listed attacks must also show swing evidence.
     local hasMarkers=learned and learned.Markers and #learned.Markers>0
-    local needSwing=not (known and known.Kind~="Skill") and not hasMarkers
+    local needSwing=not (known and (known.Kind~="Skill" or known.Mob)) and not hasMarkers
     local range=V.ParryDistance or 16
     -- Mobs close in during the wind-up: plan for anything within lunge
     -- distance now; reach and facing are checked again at press time.
@@ -844,7 +847,8 @@ local function onAnimation(model,track)
                     local mx=0
                     for _,x in ipairs(le.Reach) do mx=math.max(mx,x) end
                     -- mobs step in during the wind-up: keep a generous margin
-                    reach=math.min(range,mx+4)
+                    -- learned reach wins over the slider: ranged moves hit from far away
+                    reach=mx+4
                 end
                 local rr=rootOf(model);local mr=rootOf(myChar())
                 rec.PressDist=rr and mr and (rr.Position-mr.Position).Magnitude or nil
