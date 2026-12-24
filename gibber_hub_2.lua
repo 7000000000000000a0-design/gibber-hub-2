@@ -187,7 +187,7 @@ local V=settings and settings.Values or {}
 
 local controller={Running=true,Conns={},Watched={},Learned={},Pending={},Stats={Parries=0,Learned=0}}
 genv.__GibberHub2Combat=controller
-local LEARN_FILE="gibber_hub_learned_10517010270_v2.json" -- v1 could hold non-attack timings
+local LEARN_FILE="gibber_hub_learned_10517010270_v3.json" -- v1/v2 samples were biased by ping
 
 local function conn(c) controller.Conns[#controller.Conns+1]=c;return c end
 local function log(...) if V.Debug then print("[GibberHub]",...) end end
@@ -259,25 +259,52 @@ pcall(function()
 end)
 
 ---------------------------------------------------------------- learned timings
--- Learned[id]={Samples={seconds since start at 1x speed...},Impact=median,Name=}
-local function median(t)
-    local c=table.clone(t);table.sort(c)
-    local n=#c;if n==0 then return nil end
-    return n%2==1 and c[(n+1)/2] or (c[n/2]+c[n/2+1])/2
+-- A sample is the attacker's animation TimePosition at the moment the server
+-- says the attack landed (hit, block or parry effect). TimePosition already
+-- accounts for speed changes, and the animation and the effect reach this
+-- client over the same path, so no ping correction is needed.
+-- Moves with several impacts (TripleSlam...) keep one cluster per impact.
+local MAX_SAMPLES=40
+local function clusters(samples)
+    local sorted=table.clone(samples);table.sort(sorted)
+    local out,cur={},nil
+    for _,x in ipairs(sorted) do
+        if cur and x-cur[#cur]<=0.09 then cur[#cur+1]=x
+        else cur={x};out[#out+1]=cur end
+    end
+    return out
+end
+local function robustCenter(c)
+    -- median, then the mean of the points within 2.5 MAD (min 12 ms) of it
+    local n=#c
+    local med=n%2==1 and c[(n+1)/2] or (c[n/2]+c[n/2+1])/2
+    local dev={}
+    for i,x in ipairs(c) do dev[i]=math.abs(x-med) end
+    table.sort(dev)
+    local mad=n%2==1 and dev[(n+1)/2] or (dev[n/2]+dev[n/2+1])/2
+    local cut=math.max(0.012,2.5*mad*1.4826)
+    local sum,k=0,0
+    for _,x in ipairs(c) do if math.abs(x-med)<=cut then sum+=x;k+=1 end end
+    return sum/k,k,mad*1.4826
 end
 local function refresh(entry)
     local need=V.LearningMinSamples or 3
-    local s=entry.Samples
-    if #s<need then entry.Impact=nil;return end
-    local m=median(s);local ok=0
-    for _,x in ipairs(s) do if math.abs(x-m)<=0.08 then ok+=1 end end
-    entry.Impact=ok>=need and m or nil
+    local impacts={}
+    for _,c in ipairs(clusters(entry.Samples)) do
+        if #c>=need then
+            local center,inliers,spread=robustCenter(c)
+            if inliers>=need and spread<=0.05 then impacts[#impacts+1]=center end
+        end
+    end
+    table.sort(impacts)
+    entry.Impacts=#impacts>0 and impacts or nil
+    entry.Impact=impacts[1]
 end
 function controller:SaveLearning()
     if type(writefile)~="function" then return end
     local out={}
     for id,e in pairs(self.Learned) do out[id]={Name=e.Name,Samples=e.Samples} end
-    pcall(writefile,LEARN_FILE,HttpService:JSONEncode({version=1,attacks=out}))
+    pcall(writefile,LEARN_FILE,HttpService:JSONEncode({version=3,attacks=out}))
 end
 pcall(function()
     if type(isfile)=="function" and isfile(LEARN_FILE) then
@@ -285,23 +312,28 @@ pcall(function()
         for id,e in pairs(data.attacks or {}) do
             if type(e.Samples)=="table" then
                 local entry={Name=e.Name,Samples={}}
-                for _,x in ipairs(e.Samples) do if type(x)=="number" and x>0 and x<4 then table.insert(entry.Samples,x) end end
+                for _,x in ipairs(e.Samples) do if type(x)=="number" and x>0 and x<6 then table.insert(entry.Samples,x) end end
                 refresh(entry);controller.Learned[id]=entry
             end
         end
     end
 end)
 local dirty=false
-local function addSample(id,name,seconds)
-    if not V.LearningEnabled or seconds<=0.03 or seconds>=4 then return end
+local function addSample(id,name,seconds,source)
+    if not V.LearningEnabled or seconds<=0.02 or seconds>=6 then return end
     local e=controller.Learned[id] or {Name=name,Samples={}}
     controller.Learned[id]=e
     table.insert(e.Samples,seconds)
-    while #e.Samples>15 do table.remove(e.Samples,1) end
+    while #e.Samples>MAX_SAMPLES do table.remove(e.Samples,1) end
     local had=e.Impact;refresh(e);dirty=true
+    if V.Debug then print(("[GibberHub] sample %s %.3f s (%s)"):format(name or id,seconds,source or "?")) end
     if e.Impact and not had then
         controller.Stats.Learned+=1
-        if V.AnnounceTracking then print(("[GibberHub] learned %s (%s): hits at %.0f ms"):format(name or "?",id,e.Impact*1000)) end
+        if V.AnnounceTracking then
+            local parts={}
+            for _,x in ipairs(e.Impacts) do parts[#parts+1]=("%.0f ms"):format(x*1000) end
+            print(("[GibberHub] learned %s (%s): hits at %s"):format(name or "?",id,table.concat(parts,", ")))
+        end
     end
 end
 task.spawn(function()
@@ -310,6 +342,10 @@ end)
 
 ---------------------------------------------------------------- helpers
 local function myChar() return LocalPlayer.Character end
+-- Events are handled on the frame after they arrive, so on average they
+-- arrived half a frame earlier than the frame we read TimePosition on.
+local frameDt=1/60
+conn(RunService.Heartbeat:Connect(function(dt) frameDt=frameDt*0.9+math.min(dt,0.1)*0.1 end))
 local function rootOf(m) return m and (m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart) end
 local pingValue,pingAt=0.1,-math.huge
 local function ping()
@@ -349,20 +385,36 @@ local function canAct()
 end
 
 local lastPress=0
-local function pressBlock(reason)
+local holdUntil=0
+local function pressBlock(reason,hold)
     local now=os.clock()
-    if now-lastPress<0.25 then return false end
+    hold=math.max(hold or 0,(V.HoldMs or 180)/1000)
+    if now-lastPress<0.25 then
+        -- Already pressed for an overlapping attack: just keep blocking longer.
+        holdUntil=math.max(holdUntil,now+hold)
+        return false
+    end
     lastPress=now
+    holdUntil=now+hold
     controller.Stats.Parries+=1
     if V.AnnounceTracking then print("[GibberHub] parry:",reason) end
     task.spawn(function()
         VIM:SendKeyEvent(true,BLOCK,false,game)
-        task.wait((V.HoldMs or 180)/1000)
+        repeat task.wait(0.015) until os.clock()>=holdUntil or not controller.Running
         VIM:SendKeyEvent(false,BLOCK,false,game)
     end)
     return true
 end
-local TELL_KEYS={Dodge=Enum.KeyCode.Q,Jump=Enum.KeyCode.Space}
+local function boundKey(action,fallback)
+    local key=fallback
+    pcall(function()
+        for _,k in ipairs(require(ReplicatedStorage.Libraries.Controls).keys(action)) do
+            if typeof(k)=="EnumItem" and k.EnumType==Enum.KeyCode then key=k;break end
+        end
+    end)
+    return key
+end
+local TELL_KEYS={Dodge=boundKey("Dash",Enum.KeyCode.Q),Jump=boundKey("Jump",Enum.KeyCode.Space)}
 local function tapKey(key)
     task.spawn(function()
         VIM:SendKeyEvent(true,key,false,game);task.wait(0.06);VIM:SendKeyEvent(false,key,false,game)
@@ -394,23 +446,23 @@ end
 ---------------------------------------------------------------- per-attack scheduling
 -- Unlearned defaults as a fraction of the animation's length.
 local DEFAULT_FRACTION={M1=0.42,Critical=0.55,Mob=0.45}
-local function impactFor(id,track)
+local function impactsFor(id,track)
     local e=controller.Learned[id]
-    if e and e.Impact and V.UseLearnedTimings~=false then return e.Impact,"learned" end
+    if e and e.Impacts and V.UseLearnedTimings~=false then return e.Impacts,"learned" end
     local k=Known[id]
     if not V.UseDefaultTimings or not k then return nil end
     local f=DEFAULT_FRACTION[k.Kind];if not f then return nil end
     local len=track.Length
     if not len or len<=0 then len=0.8 end
-    return len*f,"default"
+    return {len*f},"default"
 end
 
--- Learning: the most recent attack that started near me / near a fight.
--- When a hit or parry lands, its elapsed time (scaled to 1x) is a sample.
-local recent={} -- list of {Model=,Id=,Name=,Track=,Start=,Speed=,Victim=}
--- The server sets SwingStart / ActiveSkill / AttackKind on a character that is
--- really attacking. An animation counts as a real attack if it is a known
--- attack, or if one of those was set within 0.35 s of it starting.
+-- Attacks seen recently (for learning): {Model,Id,Name,Track,Start}
+local recent={}
+-- The server sets SwingStart / ActiveSkill / AttackKind and sends Swing
+-- effects for a character that is really attacking. An animation counts as a
+-- real attack if it is a known attack, or if one of those came within 0.35 s
+-- of it starting.
 local swingAt=setmetatable({},{__mode="k"})
 local function swungNear(model,t)
     local s=swingAt[model]
@@ -421,29 +473,45 @@ local function isAttack(entry)
     if k and k.Kind~="Skill" then return true end
     return swungNear(entry.Model,entry.Start)
 end
-local function noteOutcome(victimModel,source)
+local function facing(attacker,victim,minDot)
+    local r1,r2=rootOf(attacker),rootOf(victim)
+    if not r1 or not r2 then return false,math.huge end
+    local off=r2.Position-r1.Position
+    local flat=Vector3.new(off.X,0,off.Z)
+    local dist=flat.Magnitude
+    if dist<3 then return true,dist end
+    local look=Vector3.new(r1.CFrame.LookVector.X,0,r1.CFrame.LookVector.Z)
+    if look.Magnitude<0.01 then return true,dist end
+    return look.Unit:Dot(flat.Unit)>=(minDot or 0.2),dist
+end
+-- Server said an attack landed on `victim` (optionally naming the attacker).
+-- Credit the attack animation that is playing on the attacker right now and
+-- record its TimePosition. Ambiguous cases (two candidates) are skipped.
+local function noteImpact(victim,attacker,source)
+    if not V.LearningEnabled or not victim then return end
+    local own=victim==myChar()
+    if not own and not V.ObserveOtherFights then return end
     local now=os.clock()
-    local best,bestAge
+    local candidates={}
     for i=#recent,1,-1 do
         local a=recent[i]
-        local age=now-a.Start
-        if age>3 then table.remove(recent,i)
-        elseif a.Model~=victimModel and a.Model.Parent and isAttack(a) then
-            local r1,r2=rootOf(a.Model),rootOf(victimModel)
-            if r1 and r2 and (r1.Position-r2.Position).Magnitude<=(V.LearningDistance or 22) then
-                if a.Track.IsPlaying or age<1.5 then
-                    if not best or age<bestAge then best,bestAge=a,age end
-                end
-            end
+        if now-a.Start>6 or not a.Model.Parent then table.remove(recent,i)
+        elseif a.Model~=victim and a.Track.IsPlaying and (attacker==nil or a.Model==attacker) and isAttack(a) then
+            local ok,dist=facing(a.Model,victim,0.2)
+            if ok and dist<=(V.LearningDistance or 22) then candidates[#candidates+1]=a end
         end
     end
-    if best then
-        local own=victimModel==myChar()
-        if not own and not V.ObserveOtherFights then return end
-        local latency=own and ping()*0.5 or 0
-        addSample(best.Id,best.Name,math.max(0,(bestAge-latency))*(best.Speed or 1))
-        log("sample",best.Name,best.Id,("%.0f ms"):format(bestAge*1000),source)
+    if #candidates==0 then return end
+    if #candidates>1 then
+        -- Keep only the newest animation per attacker; if two attackers remain,
+        -- it's ambiguous and not worth a wrong sample.
+        table.sort(candidates,function(x,y) return x.Start>y.Start end)
+        local first=candidates[1]
+        for i=2,#candidates do if candidates[i].Model~=first.Model then return end end
+        candidates={first}
     end
+    local a=candidates[1]
+    addSample(a.Id,a.Name,a.Track.TimePosition-frameDt*0.5*math.max(a.Track.Speed,0.05),source)
 end
 
 local function onAnimation(model,track)
@@ -459,58 +527,72 @@ local function onAnimation(model,track)
         if (r.Position-me.Position).Magnitude>far then return end
     end
     if not known and not learned then
-        -- Unknown animations can still be learned: remember anything that
-        -- plays near a fight, but only parry it once it has a timing.
-        if track.Priority~=Enum.AnimationPriority.Action and track.Priority~=Enum.AnimationPriority.Action2
-            and track.Priority~=Enum.AnimationPriority.Action3 and track.Priority~=Enum.AnimationPriority.Action4 then return end
+        -- Unknown animations can still be learned: remember action-priority
+        -- animations; they only count once the server shows a real attack.
+        local pr=track.Priority
+        if pr~=Enum.AnimationPriority.Action and pr~=Enum.AnimationPriority.Action2
+            and pr~=Enum.AnimationPriority.Action3 and pr~=Enum.AnimationPriority.Action4 then return end
     end
     local name=(known and known.Name) or (learned and learned.Name) or anim.Name
-    local entry={Model=model,Id=id,Name=name,Track=track,Start=os.clock(),Speed=math.max(track.Speed,0.05)}
+    local entry={Model=model,Id=id,Name=name,Track=track,Start=os.clock()}
     table.insert(recent,entry)
-    if #recent>40 then table.remove(recent,1) end
+    if #recent>60 then table.remove(recent,1) end
 
     if model==myChar() or not V.CombatEnabled or not allowed(model) then return end
-    local impact,src=impactFor(id,track)
-    if not impact then return end
+    local impacts,src=impactsFor(id,track)
+    if not impacts then return end
     -- Learned moves that are not listed attacks must also show swing evidence.
     local needSwing=not (known and known.Kind~="Skill")
     local range=V.ParryDistance or 16
     if not threatens(model,range+8) then return end
-    local lead=(V.ExtraLeadMs or 40)/1000+(V.PingCompensation and ping()*0.5 or 0)
     local token={}
     controller.Pending[model]=token
     task.spawn(function()
-        while controller.Running and controller.Pending[model]==token do
-            if not track.IsPlaying then return end
+        local index=1
+        while controller.Running and controller.Pending[model]==token and index<=#impacts do
+            if not track.IsPlaying then return end -- cancelled or feinted
+            -- The press has to reach the server before the hit happens there:
+            -- the hit shows up here one down-trip late and the press needs one
+            -- up-trip, so lead by the full round trip plus the margin.
+            local lead=(V.ExtraLeadMs or 40)/1000+(V.PingCompensation and ping() or 0)
             local speed=math.max(track.Speed,0.05)
-            local remaining=(impact-track.TimePosition)/speed
-            if remaining<=lead then
-                if remaining>-0.12 and threatens(model,range) and canAct()
+            local remaining=(impacts[index]-track.TimePosition)/speed
+            -- Press on the frame closest to the ideal moment, not the first after it.
+            if remaining<=lead+frameDt*0.5 then
+                if remaining>-0.08 and threatens(model,range) and canAct()
                     and (not needSwing or swungNear(model,entry.Start)) then
-                    pressBlock(("%s %s (%s)"):format(model.Name,name,src))
+                    -- Hold through every later impact of this move.
+                    local last=impacts[#impacts]
+                    local hold=(last-impacts[index])/speed+lead+0.1
+                    pressBlock(("%s %s (%s, hit %d/%d)"):format(model.Name,name,src,index,#impacts),hold)
+                    return
                 end
-                return
+                index+=1
+            else
+                RunService.Heartbeat:Wait()
             end
-            RunService.Heartbeat:Wait()
         end
     end)
 end
 
+local watching={}
 local function watchModel(model)
-    if controller.Watched[model] or not model:IsA("Model") then return end
-    local hum=model:FindFirstChildOfClass("Humanoid") or model:WaitForChild("Humanoid",5)
-    if not hum or controller.Watched[model] then return end
-    local animator=hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator",5)
-    if not animator then return end
+    if watching[model] or controller.Watched[model] or not model:IsA("Model") then return end
+    watching[model]=true -- claim it before yielding so it is never hooked twice
+    local hum=model:FindFirstChildOfClass("Humanoid") or model:WaitForChild("Humanoid",10)
+    local animator=hum and (hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator",10))
+    if not animator or not controller.Running then watching[model]=nil;return end
     local list={}
     controller.Watched[model]=list
     list[#list+1]=animator.AnimationPlayed:Connect(function(t) onAnimation(model,t) end)
-    -- Hits and parries are the learning signal.
-    local lastHealth=hum.Health
-    list[#list+1]=hum.HealthChanged:Connect(function(h)
-        if h<lastHealth-0.5 then noteOutcome(model,"hit") end
-        lastHealth=h
-    end)
+    if not controller.EffectsHooked then
+        -- Fallback learning signal only when the game's effect events can't be read.
+        local lastHealth=hum.Health
+        list[#list+1]=hum.HealthChanged:Connect(function(h)
+            if h<lastHealth-0.5 then noteImpact(model,nil,"health") end
+            lastHealth=h
+        end)
+    end
     for _,attr in ipairs({"SwingStart","ActiveSkill"}) do
         list[#list+1]=model:GetAttributeChangedSignal(attr):Connect(function()
             if model:GetAttribute(attr)~=nil then swingAt[model]=os.clock() end
@@ -531,21 +613,64 @@ local function watchModel(model)
     list[#list+1]=model.AncestryChanged:Connect(function(_,parent)
         if parent then return end
         for _,c in ipairs(list) do c:Disconnect() end
-        controller.Watched[model]=nil;controller.Pending[model]=nil
+        controller.Watched[model]=nil;controller.Pending[model]=nil;watching[model]=nil
     end)
 end
 
--- Learning from my own parries: ParryFeedbackStamp changes on my Owned holder.
-local function watchOwned()
-    local pg=LocalPlayer:WaitForChild("PlayerGui",10)
-    local owned=pg and pg:WaitForChild("Owned",10)
-    if not owned then return end
-    conn(owned:GetAttributeChangedSignal("ParryFeedbackStamp"):Connect(function()
-        if owned:GetAttribute("ParryTier")=="Bad" then return end
-        local c=myChar();if c then noteOutcome(c,"parry") end
-    end))
+---------------------------------------------------------------- server combat effects
+-- Remotes.Effects.EffectHandler carries every hit / block / parry effect and
+-- every swing, for all fights, at the moment the server applies them.
+local IMPACT={SharpHit=true,BluntHit=true,MobHit=true,Hit=true,BluntBlock=true,Block=true,Deflect=true,
+    Parry=true,ParryImpact=true,GuardBreak=true,BlockBreak=true}
+local SWING={M1Swing=true,Swing=true,RunSwing=true,RunningAttackSwing=true,MoveSwing=true,Crit=true}
+local function isModel(x) return typeof(x)=="Instance" and x:IsA("Model") end
+local function onEffect(method,...)
+    if type(method)~="string" then return end
+    if SWING[method] then
+        local who=...
+        if isModel(who) then swingAt[who]=os.clock() end
+    elseif IMPACT[method] then
+        local victim,other=...
+        if isModel(victim) then noteImpact(victim,isModel(other) and other or nil,method) end
+    end
 end
-task.spawn(watchOwned)
+local function hookEffects()
+    local ok,remote=pcall(function()
+        return ReplicatedStorage:WaitForChild("Remotes",15):WaitForChild("Effects",15):WaitForChild("EffectHandler",15)
+    end)
+    if not ok or not remote then return end
+    local EffectIds;pcall(function() EffectIds=require(ReplicatedStorage.Dictionaries.EffectIds) end)
+    -- Entries are (effect, method, args...); effect may be a numeric id.
+    local function entry(effect,method,...)
+        if type(method)=="number" and EffectIds and EffectIds.Methods then method=EffectIds.Methods[method] end
+        onEffect(method,...)
+    end
+    conn(remote.OnClientEvent:Connect(function(first,...)
+        local okRun,err=pcall(function(...)
+            if typeof(first)=="buffer" then
+                if not (EffectIds and EffectIds.DecodeBatch) then return end
+                local list=EffectIds.DecodeBatch(first,...)
+                if type(list)~="table" then return end
+                for _,v in ipairs(list) do entry(table.unpack(v,1,v.n or #v)) end
+            elseif first=="__batch" then
+                local list=...
+                if type(list)~="table" then return end
+                for _,v in ipairs(list) do
+                    if type(v)=="table" and type(v[1])=="number" then
+                        local args=table.create(v[1])
+                        for i=1,v[1] do local x=v[i+1];if x=="\0" then x=nil end;args[i]=x end
+                        entry(table.unpack(args,1,v[1]))
+                    end
+                end
+            else
+                entry(first,...)
+            end
+        end,...)
+        if not okRun and V.Debug then warn("[GibberHub] effect read failed:",err) end
+    end))
+    controller.EffectsHooked=true
+end
+hookEffects()
 
 local function hookAll()
     local function add(m) task.spawn(watchModel,m) end
