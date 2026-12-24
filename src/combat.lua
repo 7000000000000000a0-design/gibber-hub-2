@@ -673,9 +673,13 @@ local function onAnimation(model,track)
                 rec.PressDist=rr and mr and (rr.Position-mr.Position).Magnitude or nil
                 if remaining>-0.08 and threatens(model,reach) and canAct()
                     and (not needSwing or swungNear(model,entry.Start)) then
-                    -- Hold through every later impact of this move.
-                    local last=impacts[#impacts]
-                    local hold=(last-impacts[index])/speed+lead+0.1
+                    -- Multi-hit moves: a fresh press for each hit, because a
+                    -- block held from the first hit is outside the parry window
+                    -- by the next one (guard break). Hits closer than 0.3 s
+                    -- apart are covered by holding instead.
+                    local hold
+                    local nxt=impacts[index+1]
+                    if nxt and (nxt-impacts[index])/speed<0.3 then hold=(nxt-impacts[index])/speed+lead+0.1 end
                     local fresh
                     if le and le.Dodge and V.DodgeUnparryable~=false then
                         tapKey(TELL_KEYS.Dodge);rec.Dodged=true;fresh=true
@@ -685,13 +689,17 @@ local function onAnimation(model,track)
                     end
                     rec.PressAt=rec.Dodged and os.clock() or lastPressAt();rec.PressPos=track.TimePosition;rec.Merged=not fresh
                     rec.SincePrev=fresh and controller.PrevPress and (rec.PressAt-controller.PrevPress) or nil
-                    return
-                end
+                    index+=1
+                    -- skip the hits this press's hold already covers
+                    while impacts[index] and hold and (impacts[index]-impacts[index-1])/speed<0.3 do index+=1 end
+                    if index>#impacts then return end
+                else
                 if remaining<=-0.08 then rec.Skip=("the script only checked %s ms after the press time (game frame lag)"):format(ms(-remaining))
                 elseif not threatens(model,reach) then rec.Skip=("at press time the attacker was out of reach (%.1f studs, reach %.1f) or not facing me"):format(rec.PressDist or -1,reach)
                 elseif not canAct() then rec.Skip="at press time I couldn't act (knocked / ragdolled / carried)"
                 else rec.Skip="unlisted move without the server's swing signal, so it wasn't trusted" end
                 index+=1
+                end
             else
                 RunService.Heartbeat:Wait()
             end
