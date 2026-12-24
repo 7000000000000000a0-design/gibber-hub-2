@@ -22,7 +22,7 @@ local settings=factory.New({
 })
 settings:Load()
 global.__GibberHub2Settings=settings
-local hub={Build="gibber-hub-2 v1",Running=true,Settings=settings,Connections={},Errors={}}
+local hub={Build="gibber-hub-2 v"..HUB_VERSION,Version=HUB_VERSION,Running=true,Settings=settings,Connections={},Errors={}}
 global.__GibberHub2=hub
 local components={{"combat.lua","__GibberHub2Combat"},{"visuals.lua","__GibberHub2Visuals"},{"spells.lua","__GibberHub2Spells"}}
 
@@ -76,7 +76,6 @@ else
             end
         end
         local profiles=pages.Settings:Section({Name="Saved settings",Side="Right",Max=12})
-        profiles:Label({Name="Version: "..(global.__GibberHub2Sha and global.__GibberHub2Sha:sub(1,7) or "not from loader")})
         profiles:Label({Name="Toggles, sliders and keys save automatically."})
         profiles:Label({Name="F1 menu / F2 ESP / F3 parry / F4 vitals / F6 spell"})
         profiles:Button({Name="Save settings now",Callback=function()
@@ -87,6 +86,60 @@ else
             local loaded,reason=settings:Load();if not loaded then warn(reason) end
         end})
         profiles:Button({Name="Reset settings to defaults",Callback=function() settings:Reset() end})
+        -- Version: what is running, and what is newest on GitHub.
+        local ver=pages.Settings:Section({Name="Version",Side="Right",Max=6})
+        local function runningText()
+            local sha=global.__GibberHub2Sha
+            return "Running: v"..HUB_VERSION..(sha and (" ("..sha:sub(1,7)..")") or " (not via loader)")
+        end
+        local function latestText()
+            local latest=global.__GibberHub2Latest
+            if not latest then return "Latest: checking..." end
+            if latest.Error then return "Latest: couldn't check ("..latest.Error..")" end
+            local v=latest.Version and ("v"..latest.Version) or latest.Sha:sub(1,7)
+            if latest.Sha==global.__GibberHub2Sha then return "Latest: "..v.." - up to date" end
+            if settings.Values.AutoUpdate==false then return "Latest: "..v.." - update available (auto update off)" end
+            return "Latest: "..v.." - update available, installing soon"
+        end
+        -- An older loader doesn't report the latest version: look it up here.
+        local function lookupLatest()
+            local ok,err=pcall(function()
+                local repo="7000000000000000a0-design/gibber-hub-2"
+                local data=HttpService:JSONDecode(game:HttpGet("https://api.github.com/repos/"..repo.."/commits/main"))
+                local sha=data and data.sha
+                if type(sha)~="string" then error("no commit") end
+                local v=game:HttpGet("https://raw.githubusercontent.com/"..repo.."/"..sha.."/version.txt")
+                global.__GibberHub2Latest={Sha=sha,Version=v and v:match("^%s*([%w%.%-]+)") or nil,CheckedAt=os.time()}
+            end)
+            if not ok then global.__GibberHub2Latest={Error="GitHub unreachable",Sha=global.__GibberHub2Sha or ""} end
+        end
+        if not global.__GibberHub2Latest then task.spawn(lookupLatest) end
+        local runningInit,latestInit=runningText(),latestText()
+        ver:Label({Name=runningInit})
+        ver:Label({Name=latestInit})
+        ver:Button({Name="Check for updates now",Callback=function()
+            local check=global.__GibberHub2CheckNow
+            if check then task.spawn(check)
+            else task.spawn(lookupLatest);warn("Rerun the loader line to install updates from the menu") end
+        end})
+        -- Specter labels can't be changed after creation, so keep their TextLabels.
+        task.spawn(function()
+            local runningLabel,latestLabel
+            local gui=library.Gui
+            while hub.Running and gui and gui.Parent do
+                if not runningLabel or not latestLabel then
+                    for _,d in ipairs(gui:GetDescendants()) do
+                        if d:IsA("TextLabel") then
+                            if d.Text==runningInit then runningLabel=d elseif d.Text==latestInit then latestLabel=d end
+                        end
+                    end
+                end
+                local r,l=runningText(),latestText()
+                if runningLabel and runningLabel.Text~=r then runningLabel.Text=r end
+                if latestLabel and latestLabel.Text~=l then latestLabel.Text=l end
+                task.wait(2)
+            end
+        end)
         local learn=pages.Learning:Section({Name="Learned attacks",Side="Right",Max=12})
         learn:Button({Name="Save learned attacks now",Callback=function()
             local combat=global.__GibberHub2Combat
@@ -159,7 +212,7 @@ if type(queue_on_teleport)=="function" and not global.__GibberHub2Queued then
         global.__GibberHub2Queued=true
     end
 end
-print("GIBBER HUB loaded"..(global.__GibberHub2Sha and (" ("..global.__GibberHub2Sha:sub(1,7)..")") or "")..". Menu key:",settings.Keys.MenuVisible)
+print("GIBBER HUB v"..HUB_VERSION..(global.__GibberHub2Sha and (" ("..global.__GibberHub2Sha:sub(1,7)..")") or "").." loaded. Menu key:",settings.Keys.MenuVisible)
 end
 local hubOk,hubError=xpcall(startHub,debug.traceback)
 hubGlobal.__GibberHub2Starting=nil

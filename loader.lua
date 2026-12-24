@@ -33,8 +33,32 @@ local function run(sha)
     return true
 end
 
+-- What's newest on GitHub, for the menu's Version section.
+local function recordLatest(newest)
+    if not newest then
+        genv.__GibberHub2Latest={Error="GitHub unreachable",Sha=genv.__GibberHub2Sha or ""}
+        return
+    end
+    local version=get("https://raw.githubusercontent.com/"..REPO.."/"..newest.."/version.txt")
+    version=version and version:match("^%s*([%w%.%-]+)") or nil
+    genv.__GibberHub2Latest={Sha=newest,Version=version,CheckedAt=os.time()}
+end
+
 local sha=latestSha()
+recordLatest(sha)
 run(sha)
+
+local function check()
+    local newest=latestSha()
+    recordLatest(newest)
+    if newest and newest~=genv.__GibberHub2Sha then
+        local settings=genv.__GibberHub2Settings
+        if settings and settings.Values.AutoUpdate==false then return end
+        print("[GibberHub] new version found ("..newest:sub(1,7).."), updating...")
+        if run(newest) then print("[GibberHub] updated to "..newest:sub(1,7)) end
+    end
+end
+genv.__GibberHub2CheckNow=check -- the menu's "Check for updates now" button
 
 -- Live updates: one checker per session, replaced when the loader runs again.
 local token={}
@@ -43,14 +67,6 @@ task.spawn(function()
     while genv.__GibberHub2Updater==token do
         task.wait(CHECK_EVERY)
         if genv.__GibberHub2Updater~=token then break end
-        local settings=genv.__GibberHub2Settings
-        local enabled=not settings or settings.Values.AutoUpdate~=false
-        if enabled then
-            local newest=latestSha()
-            if newest and newest~=genv.__GibberHub2Sha then
-                print("[GibberHub] new version found ("..newest:sub(1,7).."), updating...")
-                if run(newest) then print("[GibberHub] updated to "..newest:sub(1,7)) end
-            end
-        end
+        check()
     end
 end)
