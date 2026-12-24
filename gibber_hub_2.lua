@@ -1,5 +1,5 @@
--- GIBBER HUB 2 v1.6 for universe 10517010270 (place 105979395375371). Potassium.
-local HUB_VERSION="1.6"
+-- GIBBER HUB 2 v1.7 for universe 10517010270 (place 105979395375371). Potassium.
+local HUB_VERSION="1.7"
 if game.GameId~=10517010270 then warn("GIBBER HUB: wrong game") return end
 if not game:IsLoaded() then game.Loaded:Wait() end
 local hubGlobal=getgenv()
@@ -430,6 +430,7 @@ local function pressBlock(reason,hold)
         holdUntil=math.max(holdUntil,now+hold)
         return false
     end
+    controller.PrevPress=lastPress
     lastPress=now
     holdUntil=now+hold
     controller.Stats.Parries+=1
@@ -441,6 +442,7 @@ local function pressBlock(reason,hold)
     end)
     return true
 end
+local function lastPressAt() return lastPress,holdUntil end
 local function boundKey(action,fallback)
     local key=fallback
     pcall(function()
@@ -523,6 +525,143 @@ local function facing(attacker,victim,minDot)
     return look.Unit:Dot(flat.Unit)>=(minDot or 0.2),dist
 end
 -- Server said an attack landed on `victim` (optionally naming the attacker).
+---------------------------------------------------------------- parry log
+-- Every attack aimed at me is followed from its animation start to what
+-- happened (parried / blocked / hit), with the timing numbers needed to see
+-- why a parry was missed. Written to gibber_hub_parry_log.txt.
+local PARRY_LOG="gibber_hub_parry_log.txt"
+local logBuf={}
+local attacksOnMe={}
+local tally={PARRY=0,BLOCK=0,HIT=0,GUARDBREAK=0,WASTED=0}
+local function ms(x) return x and tostring(math.floor(x*1000+0.5)) or "-" end
+local function plog(line)
+    line=os.date("%H:%M:%S").." "..line
+    logBuf[#logBuf+1]=line
+    if V.Debug then print("[GibberHub] "..line) end
+end
+controller.ParryLog=plog
+plog(("---- session start  hub %s  ping %s ms  lead margin %s ms  block key %s"):format(
+    tostring(genv.__GibberHub2Sha and genv.__GibberHub2Sha:sub(1,7) or "local"),ms(ping()),tostring(V.ExtraLeadMs),tostring(BLOCK.Name)))
+local function flushLog()
+    if #logBuf==0 or type(writefile)~="function" then return end
+    local chunk=table.concat(logBuf,"\n").."\n";table.clear(logBuf)
+    local ok=false
+    if type(appendfile)=="function" and type(isfile)=="function" and isfile(PARRY_LOG) then
+        ok=pcall(appendfile,PARRY_LOG,chunk)
+    end
+    if not ok then
+        local old=""
+        pcall(function() if isfile(PARRY_LOG) then old=readfile(PARRY_LOG) end end)
+        if #old>3000000 then old=old:sub(-1500000) end
+        pcall(writefile,PARRY_LOG,old..chunk)
+    end
+end
+local PARRIED={Parry=true,ParryImpact=true,Deflect=true}
+local BLOCKED={Block=true,BluntBlock=true}
+local BROKEN={GuardBreak=true,BlockBreak=true}
+local function animsOf(attacker,now)
+    local out={}
+    for i=#recent,1,-1 do
+        local a=recent[i]
+        if a.Model~=myChar() and (attacker==nil or a.Model==attacker) and now-a.Start<3 then
+            local k=Known[a.Id];local l=controller.Learned[a.Id]
+            local how=(l and l.Impacts and "learned") or (l and l.Markers and #l.Markers>0 and "marker") or (k and ("listed "..k.Kind)) or "unknown"
+            out[#out+1]=("%s [%s, %s, at %s ms]"):format(a.Name,a.Id,how,ms(a.Track.TimePosition))
+            if #out>=3 then break end
+        end
+    end
+    return #out>0 and table.concat(out,"; ") or "none seen"
+end
+-- Called for every hit / block / parry effect where I am the victim.
+local function logOutcome(method,attacker)
+    local now=os.clock()
+    local kind=PARRIED[method] and "PARRY" or BLOCKED[method] and "BLOCK" or BROKEN[method] and "GUARDBREAK" or "HIT"
+    local rec
+    for i=#attacksOnMe,1,-1 do
+        local r=attacksOnMe[i]
+        if now-r.Start<5 and (attacker==nil or r.Model==attacker) then rec=r;break end
+    end
+    if rec and rec.LastAt and now-rec.LastAt<0.08 then return end -- one hit sends several effects
+    tally[kind]+=1
+    local tag=kind=="PARRY" and "ok  " or "MISS"
+    if not rec then
+        local _,held=lastPressAt()
+        plog(("%s %s by %s  -- no parry was planned for this attack. %s  attacker was playing: %s"):format(
+            tag,method,attacker and attacker.Name or "?",now<held and "(block was held for another attack)" or "",animsOf(attacker,now)))
+        return
+    end
+    rec.LastAt=now;rec.Outcomes+=1
+    local tr=rec.Track
+    local speed=math.max(tr.Speed,0.05)
+    local actual=tr.IsPlaying and (tr.TimePosition-frameDt*0.5*speed) or nil
+    -- the predicted impact closest to where it actually landed
+    local predicted,pi=rec.Impacts[1],1
+    if actual then
+        for i,x in ipairs(rec.Impacts) do if math.abs(x-actual)<math.abs(predicted-actual) then predicted,pi=x,i end end
+    end
+    local predErr=actual and (actual-predicted)/speed
+    local parts={("%s %s by %s: %s [%s]  timing from %s"):format(tag,method,rec.Who,rec.Name,rec.Id,rec.Src)}
+    parts[#parts+1]=("predicted hit %d/%d at %s ms, landed at %s ms (%s)"):format(pi,#rec.Impacts,ms(predicted),actual and ms(actual) or "?",
+        predErr and (predErr>0 and ("+"..ms(predErr).." ms later than predicted") or (ms(-predErr).." ms earlier than predicted")) or "animation already stopped")
+    local why
+    if rec.PressAt then
+        local _,held=lastPressAt()
+        -- the press reaches the server ping/2 after sending; the hit happened
+        -- on the server ping/2 before its effect arrived here.
+        local gap=(now-rec.PressAt)-rec.Ping
+        parts[#parts+1]=("pressed %s ms before this hit arrived (%s at %s ms into the animation)%s; on the server the press landed ~%s ms %s the hit; ping %s ms, lead %s ms, frame %s ms"):format(
+            ms(now-rec.PressAt),rec.Merged and "joined an earlier press" or "press",ms(rec.PressPos),
+            rec.SincePrev and rec.SincePrev<1.6 and (", previous press "..ms(rec.SincePrev).." ms earlier") or "",
+            ms(math.abs(gap)),gap>=0 and "before" or "AFTER",ms(rec.Ping),ms(rec.Lead),ms(frameDt))
+        if kind~="PARRY" then
+            if gap<0 then why=("LATE by ~%s ms"):format(ms(-gap))
+            elseif gap>0.4 and kind~="HIT" then why=("EARLY: press was ~%s ms before the hit on the server; parry window is ~400 ms"):format(ms(gap))
+            elseif now>held then why=("block was already released %s ms before the hit (pressed too early)"):format(ms(now-held))
+            elseif gap>0.4 then why=("EARLY: press was ~%s ms before the hit on the server; parry window is ~400 ms"):format(ms(gap))
+            elseif rec.SincePrev and rec.SincePrev<1.5 then why=("parry still on cooldown: previous press only %s ms earlier (cooldown 1500 ms)"):format(ms(rec.SincePrev))
+            else why="press was inside the window but the game did not count a parry" end
+            if predErr and math.abs(predErr)>0.03 then
+                why=why..(predErr>0 and "; the hit came later than the timing said" or "; the hit came earlier than the timing said")
+            end
+        end
+    else
+        why=rec.Skip or (("no press yet: script was waiting for %s ms into the animation"):format(ms(predicted-(rec.Lead or 0)*speed)))
+        if kind=="PARRY" then why=nil end
+    end
+    if why then parts[#parts+1]="WHY: "..why end
+    plog(table.concat(parts,"\n      "))
+end
+controller.LogOutcome=logOutcome
+task.spawn(function()
+    local lastTally=""
+    local nextSummary=os.clock()+60
+    while controller.Running do
+        task.wait(1)
+        local now=os.clock()
+        for i=#attacksOnMe,1,-1 do
+            local r=attacksOnMe[i]
+            local tr=r.Track
+            local over=now-r.Start>6 or (not tr.IsPlaying and now-(r.StopAt or now)>1.5)
+            if not tr.IsPlaying and not r.StopAt then r.StopAt=now end
+            if over then
+                if r.PressAt and r.Outcomes==0 and not r.Merged then
+                    tally.WASTED+=1
+                    plog(("note pressed for %s by %s [%s, timing from %s] but no hit reached me (feint, whiff or aimed at someone else)%s"):format(
+                        r.Name,r.Who,r.Id,r.Src,r.StoppedEarly and ("; the animation stopped at "..ms(r.StoppedEarly).." ms") or ""))
+                end
+                table.remove(attacksOnMe,i)
+            end
+        end
+        if now>=nextSummary then
+            nextSummary=now+60
+            local t=("tally: parried %d, blocked %d, hit %d, guard broken %d, wasted presses %d"):format(tally.PARRY,tally.BLOCK,tally.HIT,tally.GUARDBREAK,tally.WASTED)
+            if t~=lastTally then lastTally=t;plog(t) end
+        end
+        if now%3<1 then flushLog() end
+    end
+    flushLog()
+end)
+
 -- Credit the attack animation that is playing on the attacker right now and
 -- record its TimePosition. Ambiguous cases (two candidates) are skipped.
 local function noteImpact(victim,attacker,source)
@@ -600,14 +739,21 @@ local function onAnimation(model,track)
     if not threatens(model,range+8) then return end
     local token={}
     controller.Pending[model]=token
+    local rec={Model=model,Who=model.Name,Id=id,Name=name,Src=src,Impacts=impacts,Track=track,Start=os.clock(),Ping=ping(),Outcomes=0}
+    attacksOnMe[#attacksOnMe+1]=rec
+    if #attacksOnMe>40 then table.remove(attacksOnMe,1) end
     task.spawn(function()
         local index=1
-        while controller.Running and controller.Pending[model]==token and index<=#impacts do
-            if not track.IsPlaying then return end -- cancelled or feinted
+        while controller.Running and index<=#impacts do
+            if controller.Pending[model]~=token then rec.Skip="a newer animation from the same attacker replaced this one before the press";return end
+            if not track.IsPlaying then
+                rec.Skip="the attack animation stopped before the press time";rec.StoppedEarly=track.TimePosition;return
+            end
             -- The press has to reach the server before the hit happens there:
             -- the hit shows up here one down-trip late and the press needs one
             -- up-trip, so lead by the full round trip plus the margin.
             local lead=(V.ExtraLeadMs or 40)/1000+(V.PingCompensation and ping() or 0)
+            rec.Lead=lead;rec.Ping=ping()
             local speed=math.max(track.Speed,0.05)
             local remaining=(impacts[index]-track.TimePosition)/speed
             -- Press on the frame closest to the ideal moment, not the first after it.
@@ -617,9 +763,15 @@ local function onAnimation(model,track)
                     -- Hold through every later impact of this move.
                     local last=impacts[#impacts]
                     local hold=(last-impacts[index])/speed+lead+0.1
-                    pressBlock(("%s %s (%s, hit %d/%d)"):format(model.Name,name,src,index,#impacts),hold)
+                    local fresh=pressBlock(("%s %s (%s, hit %d/%d)"):format(model.Name,name,src,index,#impacts),hold)
+                    rec.PressAt=lastPressAt();rec.PressPos=track.TimePosition;rec.Merged=not fresh
+                    rec.SincePrev=fresh and controller.PrevPress and (rec.PressAt-controller.PrevPress) or nil
                     return
                 end
+                if remaining<=-0.08 then rec.Skip=("the script only checked %s ms after the press time (game frame lag)"):format(ms(-remaining))
+                elseif not threatens(model,range) then rec.Skip="at press time the attacker was out of parry range or not facing me"
+                elseif not canAct() then rec.Skip="at press time I couldn't act (knocked / ragdolled / carried)"
+                else rec.Skip="unlisted move without the server's swing signal, so it wasn't trusted" end
                 index+=1
             else
                 RunService.Heartbeat:Wait()
@@ -684,7 +836,10 @@ local function onEffect(method,...)
         if isModel(who) then swingAt[who]=os.clock() end
     elseif IMPACT[method] then
         local victim,other=...
-        if isModel(victim) then noteImpact(victim,isModel(other) and other or nil,method) end
+        if isModel(victim) then
+            if victim==myChar() then pcall(logOutcome,method,isModel(other) and other or nil) end
+            noteImpact(victim,isModel(other) and other or nil,method)
+        end
     end
 end
 local function hookEffects()
