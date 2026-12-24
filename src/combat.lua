@@ -18,7 +18,7 @@ local V=settings and settings.Values or {}
 
 local controller={Running=true,Conns={},Watched={},Learned={},Pending={},Stats={Parries=0,Learned=0}}
 genv.__GibberHub2Combat=controller
-local LEARN_FILE="gibber_hub_learned_10517010270.json"
+local LEARN_FILE="gibber_hub_learned_10517010270_v2.json" -- v1 could hold non-attack timings
 
 local function conn(c) controller.Conns[#controller.Conns+1]=c;return c end
 local function log(...) if V.Debug then print("[GibberHub]",...) end end
@@ -31,16 +31,35 @@ local function idOf(s)
     if type(s)~="string" then return nil end
     return s:match("(%d+)%s*$")
 end
-local SKIP={Idle=true,Walk=true,Run=true,Block=true,Parry=true,ParryWhiff=true,ParryLeft=true,
-    ParryRight=true,Unsheath=true,Sheath=true,GripVictim=true,BlockHit=true,BlockBreak=true,
-    Movement=true,Loop=true,Clash=true,Rushdown=true,Equip=true,Unequip=true,Hurt=true,Stun=true}
+-- Folders and names that are never attacks.
+local SKIP={Movement=true,Reaction=true,General=true,Bases=true,Clash=true,Rushdown=true,
+    Block=true,Parry=true,ParryWhiff=true,ParryLeft=true,ParryRight=true,BlockHit=true,BlockBreak=true,
+    Unsheath=true,Sheath=true,GripVictim=true,Equip=true,Unequip=true}
+-- Matched against the animation's own (last) name only, never its folder.
+local NOT_ATTACK={"idle","walk","run","hop","jump","fall","land","climb","swim","sprint","dash","dodge",
+    "eat","howl","roar","taunt","emote","sit","sleep","rest","spawn","death","die","dead","hurt","flinch",
+    "stagger","stun","knock","ragdoll","victim","getup","recover","block","parry","guard","charge",
+    "equip","sheath","loop","pose","look","turn","cast","channel","meditat","pray","heal"}
+-- Strong attack words win over the non-attack list (RunningAttack, LungeSlash);
+-- weak ones only count when nothing says otherwise (SpitCharge is a windup).
+local STRONG={"attack","m1","critical","lunge","slash","swipe","slam","bite","strike","stab","thrust",
+    "smash","punch","kick","cleave"}
+local WEAK={"combo","light","swing","chop","heavy","spit","claw","pounce","grab","sweep","stomp","jab",
+    "hook","uppercut","shot","shoot"}
 local function kindOf(path)
-    local p=path:lower()
-    if p:find("m1") or p:find("combo") or p:find("light") then return "M1" end
-    if p:find("critical") or p:find("heavy") then return "Critical" end
-    if p:find("lunge") or p:find("running") then return "M1" end
-    if p:find("mob") then return "Mob" end
-    return "Skill"
+    local last=(path:match("([^/]+)$") or path):lower()
+    -- Mobs use Hit1/Hit2 for being hit; players' weapon Combat uses M1_1 etc.
+    if last:match("^hit%d*$") then return nil end
+    -- Being hit / grabbed, idling, or faking an attack is never parried.
+    for _,w in ipairs({"victim","feint","idle"}) do if last:find(w,1,true) then return nil end end
+    local function as(w)
+        if w=="critical" or w=="heavy" then return "Critical" end
+        return path:lower():find("mob") and "Mob" or "M1"
+    end
+    for _,w in ipairs(STRONG) do if last:find(w,1,true) then return as(w) end end
+    for _,w in ipairs(NOT_ATTACK) do if last:find(w,1,true) then return nil end end
+    for _,w in ipairs(WEAK) do if last:find(w,1,true) then return as(w) end end
+    return "Skill" -- unknown move: parried only once learned
 end
 local function scan(tbl,path,depth)
     if depth>6 then return end
@@ -51,7 +70,8 @@ local function scan(tbl,path,depth)
             if type(v)=="table" then scan(v,p,depth+1)
             else
                 local id=idOf(v)
-                if id and not Known[id] then Known[id]={Name=p:sub(2),Kind=kindOf(p)} end
+                local kind=id and kindOf(p)
+                if kind and not Known[id] then Known[id]={Name=p:sub(2),Kind=kind} end
             end
         end
     end
@@ -214,6 +234,19 @@ end
 -- Learning: the most recent attack that started near me / near a fight.
 -- When a hit or parry lands, its elapsed time (scaled to 1x) is a sample.
 local recent={} -- list of {Model=,Id=,Name=,Track=,Start=,Speed=,Victim=}
+-- The server sets SwingStart / ActiveSkill / AttackKind on a character that is
+-- really attacking. An animation counts as a real attack if it is a known
+-- attack, or if one of those was set within 0.35 s of it starting.
+local swingAt=setmetatable({},{__mode="k"})
+local function swungNear(model,t)
+    local s=swingAt[model]
+    return s~=nil and math.abs(s-t)<=0.35
+end
+local function isAttack(entry)
+    local k=Known[entry.Id]
+    if k and k.Kind~="Skill" then return true end
+    return swungNear(entry.Model,entry.Start)
+end
 local function noteOutcome(victimModel,source)
     local now=os.clock()
     local best,bestAge
@@ -221,7 +254,7 @@ local function noteOutcome(victimModel,source)
         local a=recent[i]
         local age=now-a.Start
         if age>3 then table.remove(recent,i)
-        elseif a.Model~=victimModel and a.Model.Parent then
+        elseif a.Model~=victimModel and a.Model.Parent and isAttack(a) then
             local r1,r2=rootOf(a.Model),rootOf(victimModel)
             if r1 and r2 and (r1.Position-r2.Position).Magnitude<=(V.LearningDistance or 22) then
                 if a.Track.IsPlaying or age<1.5 then
@@ -260,6 +293,8 @@ local function onAnimation(model,track)
     if model==myChar() or not V.CombatEnabled or not allowed(model) then return end
     local impact,src=impactFor(id,track)
     if not impact then return end
+    -- Learned moves that are not listed attacks must also show swing evidence.
+    local needSwing=not (known and known.Kind~="Skill")
     local range=V.ParryDistance or 16
     if not threatens(model,range+8) then return end
     local lead=(V.ExtraLeadMs or 40)/1000+(V.PingCompensation and ping()*0.5 or 0)
@@ -271,7 +306,8 @@ local function onAnimation(model,track)
             local speed=math.max(track.Speed,0.05)
             local remaining=(impact-track.TimePosition)/speed
             if remaining<=lead then
-                if remaining>-0.12 and threatens(model,range) and canAct() then
+                if remaining>-0.12 and threatens(model,range) and canAct()
+                    and (not needSwing or swungNear(model,entry.Start)) then
                     pressBlock(("%s %s (%s)"):format(model.Name,name,src))
                 end
                 return
@@ -296,9 +332,15 @@ local function watchModel(model)
         if h<lastHealth-0.5 then noteOutcome(model,"hit") end
         lastHealth=h
     end)
+    for _,attr in ipairs({"SwingStart","ActiveSkill"}) do
+        list[#list+1]=model:GetAttributeChangedSignal(attr):Connect(function()
+            if model:GetAttribute(attr)~=nil then swingAt[model]=os.clock() end
+        end)
+    end
     -- Boss/spell tells: the game sets AttackKind = Dodge/Block/Jump/Parry.
     list[#list+1]=model:GetAttributeChangedSignal("AttackKind"):Connect(function()
         local kind=model:GetAttribute("AttackKind")
+        if kind then swingAt[model]=os.clock() end
         if not kind or not V.CombatEnabled or not V.RespondToTells or model==myChar() then return end
         if not allowed(model) or not threatens(model,(V.ParryDistance or 16)+14) then return end
         task.delay((V.TellDelayMs or 300)/1000,function()
