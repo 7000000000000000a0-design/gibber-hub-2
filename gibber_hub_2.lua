@@ -1,5 +1,5 @@
--- GIBBER HUB 2 v1.8 for universe 10517010270 (place 105979395375371). Potassium.
-local HUB_VERSION="1.8"
+-- GIBBER HUB 2 v1.9 for universe 10517010270 (place 105979395375371). Potassium.
+local HUB_VERSION="1.9"
 if game.GameId~=10517010270 then warn("GIBBER HUB: wrong game") return end
 if not game:IsLoaded() then game.Loaded:Wait() end
 local hubGlobal=getgenv()
@@ -792,7 +792,12 @@ local function onAnimation(model,track)
     local hasMarkers=learned and learned.Markers and #learned.Markers>0
     local needSwing=not (known and known.Kind~="Skill") and not hasMarkers
     local range=V.ParryDistance or 16
-    if not threatens(model,range+8) then return end
+    -- Mobs close in during the wind-up: plan for anything within lunge
+    -- distance now; reach and facing are checked again at press time.
+    do
+        local r=rootOf(model);local me=rootOf(myChar())
+        if not r or not me or (r.Position-me.Position).Magnitude>math.max(range*2.5,40) then return end
+    end
     local token={}
     controller.Pending[model]=token
     local rec={Model=model,Who=model.Name,Id=id,Name=name,Src=src,Impacts=impacts,Track=track,Start=os.clock(),Ping=ping(),Outcomes=0}
