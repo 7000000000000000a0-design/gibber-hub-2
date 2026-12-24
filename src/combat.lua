@@ -452,7 +452,7 @@ local function logOutcome(method,attacker)
         end
     end
     if rec and best>0.8 then rec=nil end
-    if rec and rec.LastAt and now-rec.LastAt<0.08 then return end -- one hit sends several effects
+    if rec and rec.LastAt and now-rec.LastAt<0.08 then return true end -- one hit sends several effects; already handled
     tally[kind]+=1
     local tag=kind=="PARRY" and "ok  " or "MISS"
     if not rec then
@@ -477,7 +477,8 @@ local function logOutcome(method,attacker)
         local r=rootOf(rec.Model);local me=rootOf(myChar())
         if e and r and me then
             e.Reach=e.Reach or {}
-            table.insert(e.Reach,(r.Position-me.Position).Magnitude)
+            -- distance at the press is what the reach check compares against
+            table.insert(e.Reach,rec.PressDist or (r.Position-me.Position).Magnitude)
             while #e.Reach>20 do table.remove(e.Reach,1) end
         end
         if rec.Src=="marker" and e and e.Markers and e.Markers[pi] then
@@ -667,7 +668,8 @@ local function onAnimation(model,track)
                 if le and le.Reach and #le.Reach>=3 then
                     local mx=0
                     for _,x in ipairs(le.Reach) do mx=math.max(mx,x) end
-                    reach=math.min(range,mx+2)
+                    -- mobs step in during the wind-up: keep a generous margin
+                    reach=math.min(range,mx+4)
                 end
                 local rr=rootOf(model);local mr=rootOf(myChar())
                 rec.PressDist=rr and mr and (rr.Position-mr.Position).Magnitude or nil
