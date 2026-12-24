@@ -1,5 +1,5 @@
--- GIBBER HUB 2 v2.3 for universe 10517010270 (place 105979395375371). Potassium.
-local HUB_VERSION="2.3"
+-- GIBBER HUB 2 v2.4 for universe 10517010270 (place 105979395375371). Potassium.
+local HUB_VERSION="2.4"
 if game.GameId~=10517010270 then warn("GIBBER HUB: wrong game") return end
 if not game:IsLoaded() then game.Loaded:Wait() end
 local hubGlobal=getgenv()
