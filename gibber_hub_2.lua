@@ -1,5 +1,5 @@
--- GIBBER HUB 2 v1.5 for universe 10517010270 (place 105979395375371). Potassium.
-local HUB_VERSION="1.5"
+-- GIBBER HUB 2 v1.6 for universe 10517010270 (place 105979395375371). Potassium.
+local HUB_VERSION="1.6"
 if game.GameId~=10517010270 then warn("GIBBER HUB: wrong game") return end
 if not game:IsLoaded() then game.Loaded:Wait() end
 local hubGlobal=getgenv()
@@ -34,6 +34,7 @@ option("LearningEnabled","Learn timings when I'm hit / parry","Learning","Learni
 option("ObserveOtherFights","Learn by watching other fights","Learning","Learning","Left",true)
 option("AnnounceTracking","Print recognized attacks","Learning","Learning","Left",false)
 option("Debug","Detailed timing diagnostics","Learning","Learning","Left",false)
+option("PreloadTimings","Preload timings from animations","Learning","Learning","Left",true)
 option("LearningDistance","Attacker to victim distance","Learning","Observation range","Right",22,8,60,1)
 option("ObserverDistance","Watch fights within (studs)","Learning","Observation range","Right",90,25,400,5)
 option("LearningMinSamples","Samples before a timing is used","Learning","Observation range","Right",3,2,10,1)
@@ -304,16 +305,24 @@ end
 function controller:SaveLearning()
     if type(writefile)~="function" then return end
     local out={}
-    for id,e in pairs(self.Learned) do out[id]={Name=e.Name,Samples=e.Samples} end
+    for id,e in pairs(self.Learned) do
+        out[id]={Name=e.Name,Samples=e.Samples,Markers=e.Markers,MarkersFrom=e.MarkersFrom}
+    end
     pcall(writefile,LEARN_FILE,HttpService:JSONEncode({version=3,attacks=out}))
 end
 pcall(function()
     if type(isfile)=="function" and isfile(LEARN_FILE) then
         local data=HttpService:JSONDecode(readfile(LEARN_FILE))
         for id,e in pairs(data.attacks or {}) do
-            if type(e.Samples)=="table" then
-                local entry={Name=e.Name,Samples={}}
-                for _,x in ipairs(e.Samples) do if type(x)=="number" and x>0 and x<6 then table.insert(entry.Samples,x) end end
+            if type(e)=="table" then
+                local entry={Name=e.Name,Samples={},MarkersFrom=e.MarkersFrom}
+                for _,x in ipairs(type(e.Samples)=="table" and e.Samples or {}) do
+                    if type(x)=="number" and x>0 and x<6 then table.insert(entry.Samples,x) end
+                end
+                if type(e.Markers)=="table" then
+                    entry.Markers={}
+                    for _,x in ipairs(e.Markers) do if type(x)=="number" and x>=0 and x<10 then table.insert(entry.Markers,x) end end
+                end
                 refresh(entry);controller.Learned[id]=entry
             end
         end
@@ -337,6 +346,32 @@ local function addSample(id,name,seconds,source)
         end
     end
 end
+-- "Hit" markers: the game marks the impact frame of its attack animations
+-- with a marker / keyframe called Hit. Their times are exact, so one sighting
+-- (or the animation's keyframe data) is enough.
+local HIT_NAMES={Hit=true,hit=true,HIT=true}
+local function setMarkers(id,name,times,from)
+    table.sort(times)
+    local merged={}
+    for _,t in ipairs(times) do
+        if #merged==0 or t-merged[#merged]>0.03 then merged[#merged+1]=t end
+    end
+    local e=controller.Learned[id] or {Name=name,Samples={}}
+    controller.Learned[id]=e
+    local old=e.Markers
+    local changed=not old or #old~=#merged
+    if not changed then for i=1,#merged do if math.abs(old[i]-merged[i])>0.01 then changed=true end end end
+    -- Keyframe data is exact: a live sighting never replaces it.
+    if e.MarkersFrom=="keyframes" and from~="keyframes" then return end
+    if not changed and e.MarkersFrom then return end
+    e.Markers=merged;e.MarkersFrom=from;dirty=true
+    if V.AnnounceTracking and #merged>0 then
+        local parts={}
+        for _,x in ipairs(merged) do parts[#parts+1]=("%.0f ms"):format(x*1000) end
+        print(("[GibberHub] %s %s: Hit at %s (%s)"):format(old and "updated" or "found",name or id,table.concat(parts,", "),from))
+    end
+end
+controller.SetMarkers=setMarkers
 task.spawn(function()
     while controller.Running do task.wait(15);if dirty then dirty=false;controller:SaveLearning() end end
 end)
@@ -449,7 +484,9 @@ end
 local DEFAULT_FRACTION={M1=0.42,Critical=0.55,Mob=0.45}
 local function impactsFor(id,track)
     local e=controller.Learned[id]
+    -- 1) measured from real hits, 2) the animation's Hit markers, 3) a guess
     if e and e.Impacts and V.UseLearnedTimings~=false then return e.Impacts,"learned" end
+    if e and e.Markers and #e.Markers>0 then return e.Markers,"marker" end
     local k=Known[id]
     if not V.UseDefaultTimings or not k then return nil end
     local f=DEFAULT_FRACTION[k.Kind];if not f then return nil end
@@ -538,12 +575,27 @@ local function onAnimation(model,track)
     local entry={Model=model,Id=id,Name=name,Track=track,Start=os.clock()}
     table.insert(recent,entry)
     if #recent>60 then table.remove(recent,1) end
+    -- Record this animation's Hit markers as they play, until keyframe data
+    -- or an earlier sighting already has them.
+    if V.LearningEnabled and not (learned and learned.MarkersFrom) then
+        local seen,cons={},{}
+        local function hit()
+            seen[#seen+1]=math.max(0,track.TimePosition-frameDt*0.5*math.max(track.Speed,0.05))
+        end
+        cons[1]=track:GetMarkerReachedSignal("Hit"):Connect(hit)
+        cons[2]=track.KeyframeReached:Connect(function(kf) if HIT_NAMES[kf] then hit() end end)
+        cons[3]=track.Stopped:Connect(function()
+            for _,c in ipairs(cons) do c:Disconnect() end
+            if #seen>0 then setMarkers(id,name,seen,"seen") end
+        end)
+    end
 
     if model==myChar() or not V.CombatEnabled or not allowed(model) then return end
     local impacts,src=impactsFor(id,track)
     if not impacts then return end
     -- Learned moves that are not listed attacks must also show swing evidence.
-    local needSwing=not (known and known.Kind~="Skill")
+    local hasMarkers=learned and learned.Markers and #learned.Markers>0
+    local needSwing=not (known and known.Kind~="Skill") and not hasMarkers
     local range=V.ParryDistance or 16
     if not threatens(model,range+8) then return end
     local token={}
@@ -689,6 +741,44 @@ local function hookAll()
     end)
 end
 hookAll()
+
+-- Preload: read the Hit markers of every listed attack from its keyframe
+-- data, slowly in the background, once (results are saved).
+task.spawn(function()
+    if V.PreloadTimings==false then return end
+    local okP,KSP=pcall(function() return game:GetService("KeyframeSequenceProvider") end)
+    if not okP or not KSP then return end
+    task.wait(5)
+    local ids={}
+    for id in pairs(Known) do
+        local e=controller.Learned[id]
+        if not (e and e.MarkersFrom=="keyframes") then ids[#ids+1]=id end
+    end
+    local found,failed=0,0
+    for _,id in ipairs(ids) do
+        if not controller.Running or V.PreloadTimings==false then return end
+        local ok,seq=pcall(function() return KSP:GetKeyframeSequenceAsync("rbxassetid://"..id) end)
+        if ok and seq then
+            local times={}
+            for _,kf in ipairs(seq:GetKeyframes()) do
+                if HIT_NAMES[kf.Name] then times[#times+1]=kf.Time end
+                for _,m in ipairs(kf:GetMarkers()) do if HIT_NAMES[m.Name] then times[#times+1]=kf.Time end end
+            end
+            -- Remember "no Hit marker" too, so it isn't fetched again.
+            setMarkers(id,Known[id].Name,times,"keyframes")
+            if #times>0 then found+=1 end
+            pcall(function() seq:Destroy() end)
+        else
+            failed+=1
+            if failed>=8 and found==0 then
+                if V.AnnounceTracking then print("[GibberHub] keyframe preload not allowed here; learning from play instead") end
+                return
+            end
+        end
+        task.wait(0.15)
+    end
+    if #ids>0 then print(("[GibberHub] preloaded Hit timings for %d of %d attacks"):format(found,#ids)) end
+end)
 
 function controller:Stop()
     if not self.Running then return end

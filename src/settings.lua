@@ -26,6 +26,7 @@ option("LearningEnabled","Learn timings when I'm hit / parry","Learning","Learni
 option("ObserveOtherFights","Learn by watching other fights","Learning","Learning","Left",true)
 option("AnnounceTracking","Print recognized attacks","Learning","Learning","Left",false)
 option("Debug","Detailed timing diagnostics","Learning","Learning","Left",false)
+option("PreloadTimings","Preload timings from animations","Learning","Learning","Left",true)
 option("LearningDistance","Attacker to victim distance","Learning","Observation range","Right",22,8,60,1)
 option("ObserverDistance","Watch fights within (studs)","Learning","Observation range","Right",90,25,400,5)
 option("LearningMinSamples","Samples before a timing is used","Learning","Observation range","Right",3,2,10,1)
