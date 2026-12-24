@@ -1,5 +1,5 @@
--- GIBBER HUB 2 v1.9 for universe 10517010270 (place 105979395375371). Potassium.
-local HUB_VERSION="1.9"
+-- GIBBER HUB 2 v2.0 for universe 10517010270 (place 105979395375371). Potassium.
+local HUB_VERSION="2.0"
 if game.GameId~=10517010270 then warn("GIBBER HUB: wrong game") return end
 if not game:IsLoaded() then game.Loaded:Wait() end
 local hubGlobal=getgenv()
@@ -24,6 +24,7 @@ option("PingCompensation","Live ping compensation","Combat","Timing","Right",tru
 option("ParryDistance","Melee range (studs)","Combat","Timing","Right",16,5,40,1)
 option("ExtraLeadMs","Parry lead (ms)","Combat","Timing","Right",40,0,150,1)
 option("HoldMs","Hold block after press (ms)","Combat","Timing","Right",180,60,500,10)
+option("DodgeUnparryable","Dodge moves that can't be parried","Combat","Combat","Left",true)
 option("RespondToTells","Answer attack tells (dodge / jump / block)","Combat","Tells","Left",true)
 option("TellDelayMs","Tell response delay if unlearned (ms)","Combat","Tells","Left",300,0,1000,10)
 option("AutoSpell","Auto spell (finish rune sequence)","Combat","Auto spell","Right",true,nil,nil,nil,"F6")
@@ -309,7 +310,8 @@ function controller:SaveLearning()
     if type(writefile)~="function" then return end
     local out={}
     for id,e in pairs(self.Learned) do
-        out[id]={Name=e.Name,Samples=e.Samples,Markers=e.Markers,MarkersFrom=e.MarkersFrom,Reach=e.Reach}
+        out[id]={Name=e.Name,Samples=e.Samples,Markers=e.Markers,MarkersFrom=e.MarkersFrom,Reach=e.Reach,
+            Dodge=e.Dodge,InWindowHits=e.InWindowHits}
     end
     pcall(writefile,LEARN_FILE,HttpService:JSONEncode({version=4,attacks=out,markerOffsets=self.MarkerOffsets}))
 end
@@ -331,7 +333,8 @@ pcall(function()
         end
         for id,e in pairs(data.attacks or {}) do
             if type(e)=="table" then
-                local entry={Name=e.Name,Samples={},MarkersFrom=e.MarkersFrom}
+                local entry={Name=e.Name,Samples={},MarkersFrom=e.MarkersFrom,
+                    Dodge=e.Dodge==true or nil,InWindowHits=tonumber(e.InWindowHits)}
                 for _,x in ipairs(type(e.Samples)=="table" and e.Samples or {}) do
                     if type(x)=="number" and x>0 and x<6 then table.insert(entry.Samples,x) end
                 end
@@ -673,6 +676,20 @@ local function logOutcome(method,attacker)
             ms(now-rec.PressAt),rec.Merged and "joined an earlier press" or "press",ms(rec.PressPos),
             rec.SincePrev and rec.SincePrev<1.6 and (", previous press "..ms(rec.SincePrev).." ms earlier") or "",
             ms(math.abs(gap)),gap>=0 and "before" or "AFTER",ms(rec.Ping),ms(rec.Lead),ms(frameDt))
+        local e=controller.Learned[rec.Id]
+        if e and (kind=="PARRY" or kind=="BLOCK") and not rec.Dodged then
+            e.InWindowHits=nil
+            if e.Dodge then e.Dodge=nil;plog(("note %s was parried/blocked after all: back to parrying it"):format(rec.Name)) end
+        end
+        if kind=="HIT" and e and not rec.Dodged and gap>=0.02 and gap<=0.38 and now<held
+            and not (rec.SincePrev and rec.SincePrev<1.5) and not rec.Merged then
+            e.InWindowHits=(e.InWindowHits or 0)+1
+            if e.InWindowHits>=2 and not e.Dodge then
+                e.Dodge=true
+                plog(("note %s hit me twice while a fresh parry was up: treating it as unparryable, will dodge it instead"):format(rec.Name))
+            end
+        end
+        if rec.Dodged then parts[#parts+1]="(this move is marked unparryable, so the script dodged instead of parrying)" end
         if kind~="PARRY" then
             if gap<0 then why=("LATE by ~%s ms"):format(ms(-gap))
             elseif gap>0.4 and kind~="HIT" then why=("EARLY: press was ~%s ms before the hit on the server; parry window is ~400 ms"):format(ms(gap))
@@ -834,8 +851,14 @@ local function onAnimation(model,track)
                     -- Hold through every later impact of this move.
                     local last=impacts[#impacts]
                     local hold=(last-impacts[index])/speed+lead+0.1
-                    local fresh=pressBlock(("%s %s (%s, hit %d/%d)"):format(model.Name,name,src,index,#impacts),hold)
-                    rec.PressAt=lastPressAt();rec.PressPos=track.TimePosition;rec.Merged=not fresh
+                    local fresh
+                    if le and le.Dodge and V.DodgeUnparryable~=false then
+                        tapKey(TELL_KEYS.Dodge);rec.Dodged=true;fresh=true
+                        if V.AnnounceTracking then print("[GibberHub] dodge:",model.Name,name) end
+                    else
+                        fresh=pressBlock(("%s %s (%s, hit %d/%d)"):format(model.Name,name,src,index,#impacts),hold)
+                    end
+                    rec.PressAt=rec.Dodged and os.clock() or lastPressAt();rec.PressPos=track.TimePosition;rec.Merged=not fresh
                     rec.SincePrev=fresh and controller.PrevPress and (rec.PressAt-controller.PrevPress) or nil
                     return
                 end

@@ -16,6 +16,7 @@ option("PingCompensation","Live ping compensation","Combat","Timing","Right",tru
 option("ParryDistance","Melee range (studs)","Combat","Timing","Right",16,5,40,1)
 option("ExtraLeadMs","Parry lead (ms)","Combat","Timing","Right",40,0,150,1)
 option("HoldMs","Hold block after press (ms)","Combat","Timing","Right",180,60,500,10)
+option("DodgeUnparryable","Dodge moves that can't be parried","Combat","Combat","Left",true)
 option("RespondToTells","Answer attack tells (dodge / jump / block)","Combat","Tells","Left",true)
 option("TellDelayMs","Tell response delay if unlearned (ms)","Combat","Tells","Left",300,0,1000,10)
 option("AutoSpell","Auto spell (finish rune sequence)","Combat","Auto spell","Right",true,nil,nil,nil,"F6")
