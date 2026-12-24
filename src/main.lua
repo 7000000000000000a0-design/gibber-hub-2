@@ -76,6 +76,7 @@ else
             end
         end
         local profiles=pages.Settings:Section({Name="Saved settings",Side="Right",Max=12})
+        profiles:Label({Name="Version: "..(global.__GibberHub2Sha and global.__GibberHub2Sha:sub(1,7) or "not from loader")})
         profiles:Label({Name="Toggles, sliders and keys save automatically."})
         profiles:Label({Name="F1 menu / F2 ESP / F3 parry / F4 vitals / F6 spell"})
         profiles:Button({Name="Save settings now",Callback=function()
@@ -150,16 +151,15 @@ for _,item in ipairs(components) do
         if not loaded then hub.Errors[item[1]]=tostring(reason);warn("Hub module failed:",item[1],reason) end
     end)
 end
--- Reload after teleports: a local copy wins, otherwise the GitHub version.
+-- Reload after teleports through the loader, so the newest version runs.
 if type(queue_on_teleport)=="function" and not global.__GibberHub2Queued then
     if pcall(queue_on_teleport,[[
-        if isfile and isfile("gibber_hub_2.lua") then assert(loadstring(readfile("gibber_hub_2.lua")))()
-        else loadstring(game:HttpGet("https://raw.githubusercontent.com/7000000000000000a0-design/gibber-hub-2/main/gibber_hub_2.lua"))() end
+        loadstring(game:HttpGet("https://raw.githubusercontent.com/7000000000000000a0-design/gibber-hub-2/main/loader.lua"))()
     ]]) then
         global.__GibberHub2Queued=true
     end
 end
-print("GIBBER HUB loaded. Menu key:",settings.Keys.MenuVisible)
+print("GIBBER HUB loaded"..(global.__GibberHub2Sha and (" ("..global.__GibberHub2Sha:sub(1,7)..")") or "")..". Menu key:",settings.Keys.MenuVisible)
 end
 local hubOk,hubError=xpcall(startHub,debug.traceback)
 hubGlobal.__GibberHub2Starting=nil

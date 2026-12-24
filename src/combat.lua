@@ -142,11 +142,16 @@ end)
 ---------------------------------------------------------------- helpers
 local function myChar() return LocalPlayer.Character end
 local function rootOf(m) return m and (m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart) end
+local pingValue,pingAt=0.1,-math.huge
 local function ping()
+    local now=os.clock()
+    if now-pingAt<0.5 then return pingValue end
+    pingAt=now
     local ok,v=pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()/1000 end)
-    if ok and type(v)=="number" and v>0 and v<2 then return v end
+    if ok and type(v)=="number" and v>0 and v<2 then pingValue=v;return v end
     ok,v=pcall(function() return LocalPlayer:GetNetworkPing() end)
-    return (ok and type(v)=="number") and v*2 or 0.1
+    pingValue=(ok and type(v)=="number") and v*2 or 0.1
+    return pingValue
 end
 local function sameSquad(plr)
     if not plr then return false end
@@ -277,11 +282,16 @@ local function onAnimation(model,track)
     local anim=track.Animation;if not anim then return end
     local id=idOf(anim.AnimationId);if not id then return end
     local known=Known[id];local learned=controller.Learned[id]
+    -- Nothing far away matters for parrying or learning: skip it cheaply.
+    if model~=myChar() then
+        local r=rootOf(model);local me=rootOf(myChar())
+        if not r or not me then return end
+        local far=math.max(V.ObserverDistance or 90,(V.ParryDistance or 16)+20)
+        if (r.Position-me.Position).Magnitude>far then return end
+    end
     if not known and not learned then
         -- Unknown animations can still be learned: remember anything that
         -- plays near a fight, but only parry it once it has a timing.
-        local r=rootOf(model);local me=rootOf(myChar())
-        if not r or not me or (r.Position-me.Position).Magnitude>(V.ObserverDistance or 90) then return end
         if track.Priority~=Enum.AnimationPriority.Action and track.Priority~=Enum.AnimationPriority.Action2
             and track.Priority~=Enum.AnimationPriority.Action3 and track.Priority~=Enum.AnimationPriority.Action4 then return end
     end

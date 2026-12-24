@@ -51,17 +51,39 @@ end
 local remote
 pcall(function() remote=ReplicatedStorage:WaitForChild("Remotes",10):WaitForChild("Skills",10):WaitForChild("Ritual",10) end)
 local state
-local function findState()
-    if state and rawget(state,"remote")==remote then return state end
-    if type(getgc)~="function" or not remote then return nil end
-    local ok,objs=pcall(getgc,true)
-    if not ok then return nil end
-    for _,t in ipairs(objs) do
-        if type(t)=="table" and rawget(t,"remote")==remote and type(rawget(t,"pending"))=="table" then
-            state=t;return t
+local function isState(t) return type(t)=="table" and rawget(t,"remote")==remote and type(rawget(t,"pending"))=="table" end
+-- Cheap: the game's Ritual handler keeps its state object as an upvalue of
+-- its OnClientEvent connection.
+local function fromConnections()
+    if type(getconnections)~="function" or type(debug)~="table" or type(debug.getupvalues)~="function" then return nil end
+    local ok,list=pcall(getconnections,remote.OnClientEvent)
+    if not ok or type(list)~="table" then return nil end
+    for _,c in ipairs(list) do
+        local fn=c.Function
+        if type(fn)=="function" then
+            local ok2,ups=pcall(debug.getupvalues,fn)
+            if ok2 and type(ups)=="table" then
+                for _,u in pairs(ups) do if isState(u) then return u end end
+            end
         end
     end
     return nil
+end
+-- Expensive full scan: at most once a minute, never on every cast.
+local lastScan=-math.huge
+local function fromGc()
+    if type(getgc)~="function" or os.clock()-lastScan<60 then return nil end
+    lastScan=os.clock()
+    local ok,objs=pcall(getgc,true)
+    if not ok then return nil end
+    for _,t in ipairs(objs) do if isState(t) then return t end end
+    return nil
+end
+local function findState()
+    if state and isState(state) then return state end
+    if not remote then return nil end
+    state=fromConnections() or fromGc()
+    return state
 end
 -- Remaining runes from the game's own state.
 local function remainingFromState(s)
@@ -173,6 +195,10 @@ function controller:Stop()
     for _,c in ipairs(self.Conns) do c:Disconnect() end
     if genv.__GibberHub2Spells==self then genv.__GibberHub2Spells=nil end
 end
-print("[GibberHub] auto spell ready: runes",keyFor("Z").Name,keyFor("X").Name,keyFor("C").Name,
-    findState() and "(reading game state)" or "(reading the panel)")
+-- Find the state in the background so loading never stalls a frame budget.
+task.defer(function()
+    print("[GibberHub] auto spell ready: runes",keyFor("Z").Name,keyFor("X").Name,keyFor("C").Name,
+        (remote and fromConnections()) and "(reading game state)" or "(will look for game state on first cast)")
+    state=state or (remote and fromConnections())
+end)
 return controller

@@ -50,6 +50,7 @@ option("OwnHud","My vitals panel","HUD","My vitals","Left",true,nil,nil,nil,"F4"
 option("OwnHudValues","Show raw numbers","HUD","My vitals","Left",true)
 option("ShowPulse","Show pulse","HUD","My vitals","Left",true)
 option("ShowSurge","Show surge state","HUD","My vitals","Left",true)
+option("AutoUpdate","Auto update while playing","Settings","Interface","Left",true)
 option("MenuVisible","Menu visible","Settings","Interface","Left",true,nil,nil,nil,"F1")
 definitions[#definitions].BindLabel="Show / hide menu key"
 local inline={CombatEnabled=true,AutoSpell=true,ESPEnabled=true,OwnHud=true,MenuVisible=true}
@@ -310,11 +311,16 @@ end)
 ---------------------------------------------------------------- helpers
 local function myChar() return LocalPlayer.Character end
 local function rootOf(m) return m and (m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart) end
+local pingValue,pingAt=0.1,-math.huge
 local function ping()
+    local now=os.clock()
+    if now-pingAt<0.5 then return pingValue end
+    pingAt=now
     local ok,v=pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()/1000 end)
-    if ok and type(v)=="number" and v>0 and v<2 then return v end
+    if ok and type(v)=="number" and v>0 and v<2 then pingValue=v;return v end
     ok,v=pcall(function() return LocalPlayer:GetNetworkPing() end)
-    return (ok and type(v)=="number") and v*2 or 0.1
+    pingValue=(ok and type(v)=="number") and v*2 or 0.1
+    return pingValue
 end
 local function sameSquad(plr)
     if not plr then return false end
@@ -445,11 +451,16 @@ local function onAnimation(model,track)
     local anim=track.Animation;if not anim then return end
     local id=idOf(anim.AnimationId);if not id then return end
     local known=Known[id];local learned=controller.Learned[id]
+    -- Nothing far away matters for parrying or learning: skip it cheaply.
+    if model~=myChar() then
+        local r=rootOf(model);local me=rootOf(myChar())
+        if not r or not me then return end
+        local far=math.max(V.ObserverDistance or 90,(V.ParryDistance or 16)+20)
+        if (r.Position-me.Position).Magnitude>far then return end
+    end
     if not known and not learned then
         -- Unknown animations can still be learned: remember anything that
         -- plays near a fight, but only parry it once it has a timing.
-        local r=rootOf(model);local me=rootOf(myChar())
-        if not r or not me or (r.Position-me.Position).Magnitude>(V.ObserverDistance or 90) then return end
         if track.Priority~=Enum.AnimationPriority.Action and track.Priority~=Enum.AnimationPriority.Action2
             and track.Priority~=Enum.AnimationPriority.Action3 and track.Priority~=Enum.AnimationPriority.Action4 then return end
     end
@@ -646,6 +657,7 @@ local function makeEsp(model)
     e.BB,e.BF=bar(bb,3,COLORS.Blood)
     return e
 end
+local SURGE_COLOR,WHITE=Color3.fromRGB(255,120,255),Color3.new(1,1,1)
 local function displayName(model)
     local plr=Players:GetPlayerFromCharacter(model)
     if plr then return plr.DisplayName end
@@ -669,13 +681,28 @@ local function tracked()
     return out
 end
 local function frac(a,b) if not a or not b or b<=0 then return nil end return math.clamp(a/b,0,1) end
+-- Writing a GUI property re-lays-out the GUI even when the value is the
+-- same, so every write goes through a cache and only real changes are sent.
+local cache=setmetatable({},{__mode="k"})
+local function put(obj,prop,value)
+    local c=cache[obj];if not c then c={};cache[obj]=c end
+    if c[prop]~=value then c[prop]=value;obj[prop]=value end
+end
 local function setBar(back,fill,f,show)
-    back.Visible=show and f~=nil
-    if f then fill.Size=UDim2.fromScale(f,1) end
+    put(back,"Visible",show and f~=nil)
+    if f and show then
+        f=math.floor(f*100+0.5)/100 -- 1% steps
+        put(fill,"Size",UDim2.fromScale(f,1))
+    end
+end
+local nameCache=setmetatable({},{__mode="k"})
+local function cachedName(m)
+    local n=nameCache[m];if not n then n=displayName(m);nameCache[m]=n end
+    return n
 end
 local acc=0
 local function stepEsp(dt)
-    acc+=dt;if acc<0.1 then return end;acc=0
+    acc+=dt;if acc<0.2 then return end;acc=0
     if not V.ESPEnabled then
         for m,e in pairs(controller.Esp) do e.Gui:Destroy();controller.Esp[m]=nil end
         return
@@ -692,15 +719,15 @@ local function stepEsp(dt)
             local r=m:FindFirstChild("HumanoidRootPart")
             local dist=(me and r) and (me.Position-r.Position).Magnitude or 0
             local visible=dist<=(V.ESPDistance or 500)
-            e.Gui.Enabled=visible;e.Gui.AlwaysOnTop=V.ThroughWalls
+            put(e.Gui,"Enabled",visible);put(e.Gui,"AlwaysOnTop",V.ThroughWalls==true)
             if visible then
                 local d=controller.Read(m)
-                local label=V.Names and displayName(m) or ""
-                if V.HealthBar and d.Health then label=label..(" [%d]"):format(math.floor(d.Health+0.5)) end
+                local label=V.Names and cachedName(m) or ""
+                if V.HealthBar and d.Health then label=label.." ["..math.floor(d.Health+0.5).."]" end
                 if V.SurgeMark and d.Surging then label=label.." SURGE" end
                 if d.Knocked then label=label.." (knocked)" end
-                e.Name.Text=label;e.Name.Visible=label~=""
-                e.Name.TextColor3=d.Surging and Color3.fromRGB(255,120,255) or Color3.new(1,1,1)
+                put(e.Name,"Text",label);put(e.Name,"Visible",label~="")
+                put(e.Name,"TextColor3",d.Surging and SURGE_COLOR or WHITE)
                 setBar(e.HB,e.HF,frac(d.Health,d.MaxHealth),V.HealthBar)
                 setBar(e.PB,e.PF,frac(d.Posture,d.MaxPosture),V.PostureBar)
                 setBar(e.BB,e.BF,frac(d.Blood,d.MaxBlood),V.BloodBar)
@@ -732,21 +759,23 @@ end
 row("Health",1,COLORS.Health);row("Blood",2,COLORS.Blood);row("Posture",3,COLORS.Posture)
 row("Pulse",4,Color3.fromRGB(90,170,255));row("Surge",5,Color3.fromRGB(230,110,255))
 local function setRow(key,label,value,max,show)
-    local r=rows[key];r.Frame.Visible=show
+    local r=rows[key];put(r.Frame,"Visible",show)
     if not show then return end
     local f=frac(value,max)
+    local text
     if V.OwnHudValues and value then
-        r.Text.Text=max and ("%s  %d / %d  (%d%%)"):format(label,math.floor(value+0.5),math.floor(max+0.5),math.floor((f or 0)*100+0.5))
+        text=max and ("%s  %d / %d  (%d%%)"):format(label,math.floor(value+0.5),math.floor(max+0.5),math.floor((f or 0)*100+0.5))
             or ("%s  %s"):format(label,tostring(value))
     else
-        r.Text.Text=f and ("%s  %d%%"):format(label,math.floor(f*100+0.5)) or (label.."  -")
+        text=f and ("%s  %d%%"):format(label,math.floor(f*100+0.5)) or (label.."  -")
     end
-    r.Fill.Size=UDim2.fromScale(f or 0,1)
+    put(r.Text,"Text",text)
+    put(r.Fill,"Size",UDim2.fromScale(math.floor((f or 0)*100+0.5)/100,1))
 end
 local hacc=0
 local function stepHud(dt)
-    hacc+=dt;if hacc<0.1 then return end;hacc=0
-    hud.Enabled=V.OwnHud==true
+    hacc+=dt;if hacc<0.15 then return end;hacc=0
+    put(hud,"Enabled",V.OwnHud==true)
     if not hud.Enabled then return end
     local c=LocalPlayer.Character
     if not c then return end
@@ -756,7 +785,7 @@ local function stepHud(dt)
     setRow("Posture","Posture",d.Posture,d.MaxPosture,true)
     setRow("Pulse","Pulse",d.Pulse,d.MaxPulse,V.ShowPulse and d.Pulse~=nil)
     -- Surge state, from the same attributes the game's SurgeHud uses.
-    local r=rows.Surge;r.Frame.Visible=V.ShowSurge==true
+    local r=rows.Surge;put(r.Frame,"Visible",V.ShowSurge==true)
     if V.ShowSurge then
         local now=workspace:GetServerTimeNow()
         local surgeEnd=LocalPlayer:GetAttribute("SurgeEnd")
@@ -769,7 +798,7 @@ local function stepHud(dt)
         elseif LocalPlayer:GetAttribute("SurgeReady")==true then state="ready";f=1
         elseif LocalPlayer:GetAttribute("SurgeUnlocked") then state="not ready";f=0
         else state="locked";f=0 end
-        r.Text.Text="Surge  "..state;r.Fill.Size=UDim2.fromScale(f,1)
+        put(r.Text,"Text","Surge  "..state);put(r.Fill,"Size",UDim2.fromScale(f,1))
     end
 end
 
@@ -840,17 +869,39 @@ end
 local remote
 pcall(function() remote=ReplicatedStorage:WaitForChild("Remotes",10):WaitForChild("Skills",10):WaitForChild("Ritual",10) end)
 local state
-local function findState()
-    if state and rawget(state,"remote")==remote then return state end
-    if type(getgc)~="function" or not remote then return nil end
-    local ok,objs=pcall(getgc,true)
-    if not ok then return nil end
-    for _,t in ipairs(objs) do
-        if type(t)=="table" and rawget(t,"remote")==remote and type(rawget(t,"pending"))=="table" then
-            state=t;return t
+local function isState(t) return type(t)=="table" and rawget(t,"remote")==remote and type(rawget(t,"pending"))=="table" end
+-- Cheap: the game's Ritual handler keeps its state object as an upvalue of
+-- its OnClientEvent connection.
+local function fromConnections()
+    if type(getconnections)~="function" or type(debug)~="table" or type(debug.getupvalues)~="function" then return nil end
+    local ok,list=pcall(getconnections,remote.OnClientEvent)
+    if not ok or type(list)~="table" then return nil end
+    for _,c in ipairs(list) do
+        local fn=c.Function
+        if type(fn)=="function" then
+            local ok2,ups=pcall(debug.getupvalues,fn)
+            if ok2 and type(ups)=="table" then
+                for _,u in pairs(ups) do if isState(u) then return u end end
+            end
         end
     end
     return nil
+end
+-- Expensive full scan: at most once a minute, never on every cast.
+local lastScan=-math.huge
+local function fromGc()
+    if type(getgc)~="function" or os.clock()-lastScan<60 then return nil end
+    lastScan=os.clock()
+    local ok,objs=pcall(getgc,true)
+    if not ok then return nil end
+    for _,t in ipairs(objs) do if isState(t) then return t end end
+    return nil
+end
+local function findState()
+    if state and isState(state) then return state end
+    if not remote then return nil end
+    state=fromConnections() or fromGc()
+    return state
 end
 -- Remaining runes from the game's own state.
 local function remainingFromState(s)
@@ -962,8 +1013,12 @@ function controller:Stop()
     for _,c in ipairs(self.Conns) do c:Disconnect() end
     if genv.__GibberHub2Spells==self then genv.__GibberHub2Spells=nil end
 end
-print("[GibberHub] auto spell ready: runes",keyFor("Z").Name,keyFor("X").Name,keyFor("C").Name,
-    findState() and "(reading game state)" or "(reading the panel)")
+-- Find the state in the background so loading never stalls a frame budget.
+task.defer(function()
+    print("[GibberHub] auto spell ready: runes",keyFor("Z").Name,keyFor("X").Name,keyFor("C").Name,
+        (remote and fromConnections()) and "(reading game state)" or "(will look for game state on first cast)")
+    state=state or (remote and fromConnections())
+end)
 return controller
 ]===]
 modules[ [=[potassium_specter_library_loader.lua]=] ] = [==[local cache=[=[gibber_hub2_specter_ui_84405c42.lua]=]
@@ -1176,6 +1231,7 @@ else
             end
         end
         local profiles=pages.Settings:Section({Name="Saved settings",Side="Right",Max=12})
+        profiles:Label({Name="Version: "..(global.__GibberHub2Sha and global.__GibberHub2Sha:sub(1,7) or "not from loader")})
         profiles:Label({Name="Toggles, sliders and keys save automatically."})
         profiles:Label({Name="F1 menu / F2 ESP / F3 parry / F4 vitals / F6 spell"})
         profiles:Button({Name="Save settings now",Callback=function()
@@ -1250,16 +1306,15 @@ for _,item in ipairs(components) do
         if not loaded then hub.Errors[item[1]]=tostring(reason);warn("Hub module failed:",item[1],reason) end
     end)
 end
--- Reload after teleports: a local copy wins, otherwise the GitHub version.
+-- Reload after teleports through the loader, so the newest version runs.
 if type(queue_on_teleport)=="function" and not global.__GibberHub2Queued then
     if pcall(queue_on_teleport,[[
-        if isfile and isfile("gibber_hub_2.lua") then assert(loadstring(readfile("gibber_hub_2.lua")))()
-        else loadstring(game:HttpGet("https://raw.githubusercontent.com/7000000000000000a0-design/gibber-hub-2/main/gibber_hub_2.lua"))() end
+        loadstring(game:HttpGet("https://raw.githubusercontent.com/7000000000000000a0-design/gibber-hub-2/main/loader.lua"))()
     ]]) then
         global.__GibberHub2Queued=true
     end
 end
-print("GIBBER HUB loaded. Menu key:",settings.Keys.MenuVisible)
+print("GIBBER HUB loaded"..(global.__GibberHub2Sha and (" ("..global.__GibberHub2Sha:sub(1,7)..")") or "")..". Menu key:",settings.Keys.MenuVisible)
 end
 local hubOk,hubError=xpcall(startHub,debug.traceback)
 hubGlobal.__GibberHub2Starting=nil

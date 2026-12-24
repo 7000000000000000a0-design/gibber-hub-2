@@ -43,6 +43,7 @@ option("OwnHud","My vitals panel","HUD","My vitals","Left",true,nil,nil,nil,"F4"
 option("OwnHudValues","Show raw numbers","HUD","My vitals","Left",true)
 option("ShowPulse","Show pulse","HUD","My vitals","Left",true)
 option("ShowSurge","Show surge state","HUD","My vitals","Left",true)
+option("AutoUpdate","Auto update while playing","Settings","Interface","Left",true)
 option("MenuVisible","Menu visible","Settings","Interface","Left",true,nil,nil,nil,"F1")
 definitions[#definitions].BindLabel="Show / hide menu key"
 local inline={CombatEnabled=true,AutoSpell=true,ESPEnabled=true,OwnHud=true,MenuVisible=true}

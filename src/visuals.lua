@@ -78,6 +78,7 @@ local function makeEsp(model)
     e.BB,e.BF=bar(bb,3,COLORS.Blood)
     return e
 end
+local SURGE_COLOR,WHITE=Color3.fromRGB(255,120,255),Color3.new(1,1,1)
 local function displayName(model)
     local plr=Players:GetPlayerFromCharacter(model)
     if plr then return plr.DisplayName end
@@ -101,13 +102,28 @@ local function tracked()
     return out
 end
 local function frac(a,b) if not a or not b or b<=0 then return nil end return math.clamp(a/b,0,1) end
+-- Writing a GUI property re-lays-out the GUI even when the value is the
+-- same, so every write goes through a cache and only real changes are sent.
+local cache=setmetatable({},{__mode="k"})
+local function put(obj,prop,value)
+    local c=cache[obj];if not c then c={};cache[obj]=c end
+    if c[prop]~=value then c[prop]=value;obj[prop]=value end
+end
 local function setBar(back,fill,f,show)
-    back.Visible=show and f~=nil
-    if f then fill.Size=UDim2.fromScale(f,1) end
+    put(back,"Visible",show and f~=nil)
+    if f and show then
+        f=math.floor(f*100+0.5)/100 -- 1% steps
+        put(fill,"Size",UDim2.fromScale(f,1))
+    end
+end
+local nameCache=setmetatable({},{__mode="k"})
+local function cachedName(m)
+    local n=nameCache[m];if not n then n=displayName(m);nameCache[m]=n end
+    return n
 end
 local acc=0
 local function stepEsp(dt)
-    acc+=dt;if acc<0.1 then return end;acc=0
+    acc+=dt;if acc<0.2 then return end;acc=0
     if not V.ESPEnabled then
         for m,e in pairs(controller.Esp) do e.Gui:Destroy();controller.Esp[m]=nil end
         return
@@ -124,15 +140,15 @@ local function stepEsp(dt)
             local r=m:FindFirstChild("HumanoidRootPart")
             local dist=(me and r) and (me.Position-r.Position).Magnitude or 0
             local visible=dist<=(V.ESPDistance or 500)
-            e.Gui.Enabled=visible;e.Gui.AlwaysOnTop=V.ThroughWalls
+            put(e.Gui,"Enabled",visible);put(e.Gui,"AlwaysOnTop",V.ThroughWalls==true)
             if visible then
                 local d=controller.Read(m)
-                local label=V.Names and displayName(m) or ""
-                if V.HealthBar and d.Health then label=label..(" [%d]"):format(math.floor(d.Health+0.5)) end
+                local label=V.Names and cachedName(m) or ""
+                if V.HealthBar and d.Health then label=label.." ["..math.floor(d.Health+0.5).."]" end
                 if V.SurgeMark and d.Surging then label=label.." SURGE" end
                 if d.Knocked then label=label.." (knocked)" end
-                e.Name.Text=label;e.Name.Visible=label~=""
-                e.Name.TextColor3=d.Surging and Color3.fromRGB(255,120,255) or Color3.new(1,1,1)
+                put(e.Name,"Text",label);put(e.Name,"Visible",label~="")
+                put(e.Name,"TextColor3",d.Surging and SURGE_COLOR or WHITE)
                 setBar(e.HB,e.HF,frac(d.Health,d.MaxHealth),V.HealthBar)
                 setBar(e.PB,e.PF,frac(d.Posture,d.MaxPosture),V.PostureBar)
                 setBar(e.BB,e.BF,frac(d.Blood,d.MaxBlood),V.BloodBar)
@@ -164,21 +180,23 @@ end
 row("Health",1,COLORS.Health);row("Blood",2,COLORS.Blood);row("Posture",3,COLORS.Posture)
 row("Pulse",4,Color3.fromRGB(90,170,255));row("Surge",5,Color3.fromRGB(230,110,255))
 local function setRow(key,label,value,max,show)
-    local r=rows[key];r.Frame.Visible=show
+    local r=rows[key];put(r.Frame,"Visible",show)
     if not show then return end
     local f=frac(value,max)
+    local text
     if V.OwnHudValues and value then
-        r.Text.Text=max and ("%s  %d / %d  (%d%%)"):format(label,math.floor(value+0.5),math.floor(max+0.5),math.floor((f or 0)*100+0.5))
+        text=max and ("%s  %d / %d  (%d%%)"):format(label,math.floor(value+0.5),math.floor(max+0.5),math.floor((f or 0)*100+0.5))
             or ("%s  %s"):format(label,tostring(value))
     else
-        r.Text.Text=f and ("%s  %d%%"):format(label,math.floor(f*100+0.5)) or (label.."  -")
+        text=f and ("%s  %d%%"):format(label,math.floor(f*100+0.5)) or (label.."  -")
     end
-    r.Fill.Size=UDim2.fromScale(f or 0,1)
+    put(r.Text,"Text",text)
+    put(r.Fill,"Size",UDim2.fromScale(math.floor((f or 0)*100+0.5)/100,1))
 end
 local hacc=0
 local function stepHud(dt)
-    hacc+=dt;if hacc<0.1 then return end;hacc=0
-    hud.Enabled=V.OwnHud==true
+    hacc+=dt;if hacc<0.15 then return end;hacc=0
+    put(hud,"Enabled",V.OwnHud==true)
     if not hud.Enabled then return end
     local c=LocalPlayer.Character
     if not c then return end
@@ -188,7 +206,7 @@ local function stepHud(dt)
     setRow("Posture","Posture",d.Posture,d.MaxPosture,true)
     setRow("Pulse","Pulse",d.Pulse,d.MaxPulse,V.ShowPulse and d.Pulse~=nil)
     -- Surge state, from the same attributes the game's SurgeHud uses.
-    local r=rows.Surge;r.Frame.Visible=V.ShowSurge==true
+    local r=rows.Surge;put(r.Frame,"Visible",V.ShowSurge==true)
     if V.ShowSurge then
         local now=workspace:GetServerTimeNow()
         local surgeEnd=LocalPlayer:GetAttribute("SurgeEnd")
@@ -201,7 +219,7 @@ local function stepHud(dt)
         elseif LocalPlayer:GetAttribute("SurgeReady")==true then state="ready";f=1
         elseif LocalPlayer:GetAttribute("SurgeUnlocked") then state="not ready";f=0
         else state="locked";f=0 end
-        r.Text.Text="Surge  "..state;r.Fill.Size=UDim2.fromScale(f,1)
+        put(r.Text,"Text","Surge  "..state);put(r.Fill,"Size",UDim2.fromScale(f,1))
     end
 end
 
