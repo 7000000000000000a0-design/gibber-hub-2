@@ -417,7 +417,8 @@ local function flushLog()
         pcall(writefile,PARRY_LOG,old..chunk)
     end
 end
-local PARRIED={Parry=true,ParryImpact=true}
+-- Deflect / Parry / ParryImpact are played on the character that parried.
+local PARRIED={Parry=true,ParryImpact=true,Deflect=true}
 local BLOCKED={Block=true,BluntBlock=true}
 local BROKEN={GuardBreak=true,BlockBreak=true}
 local function animsOf(attacker,now)
@@ -436,10 +437,6 @@ end
 -- Called for every hit / block / parry effect where I am the victim.
 local function logOutcome(method,attacker)
     local now=os.clock()
-    if method=="Deflect" then
-        plog(("note %s deflected my attack"):format(attacker and attacker.Name or "?"))
-        return
-    end
     local kind=PARRIED[method] and "PARRY" or BLOCKED[method] and "BLOCK" or BROKEN[method] and "GUARDBREAK" or "HIT"
     -- The attack this hit belongs to: the tracked swing whose predicted
     -- impact is closest to now (a combo's next swing often starts first).
