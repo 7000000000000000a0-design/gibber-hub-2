@@ -275,7 +275,10 @@ local lastPress=0
 local holdUntil=0
 local function pressBlock(reason,hold)
     local now=os.clock()
-    hold=math.max(hold or 0,(V.HoldMs or 180)/1000)
+    -- Hits land up to ~120 ms off their usual time; letting go before the
+    -- hit turns a parry into a clean hit. Hold at least 0.45 s (the parry
+    -- window is 0.4 s; past it the hold is a normal block).
+    hold=math.max(hold or 0,(V.HoldMs or 450)/1000,0.45)
     if now-lastPress<0.25 then
         -- Already pressed for an overlapping attack: just keep blocking longer.
         holdUntil=math.max(holdUntil,now+hold)

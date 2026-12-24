@@ -1,5 +1,5 @@
--- GIBBER HUB 2 v2.4 for universe 10517010270 (place 105979395375371). Potassium.
-local HUB_VERSION="2.4"
+-- GIBBER HUB 2 v2.5 for universe 10517010270 (place 105979395375371). Potassium.
+local HUB_VERSION="2.5"
 if game.GameId~=10517010270 then warn("GIBBER HUB: wrong game") return end
 if not game:IsLoaded() then game.Loaded:Wait() end
 local hubGlobal=getgenv()
@@ -23,7 +23,7 @@ option("UseDefaultTimings","Parry unlearned M1s / criticals","Combat","Parrying"
 option("PingCompensation","Live ping compensation","Combat","Timing","Right",true)
 option("ParryDistance","Melee range (studs)","Combat","Timing","Right",16,5,40,1)
 option("ExtraLeadMs","Parry lead (ms)","Combat","Timing","Right",40,0,150,1)
-option("HoldMs","Hold block after press (ms)","Combat","Timing","Right",180,60,500,10)
+option("HoldMs","Hold block after press (ms)","Combat","Timing","Right",450,60,800,10)
 option("DodgeUnparryable","Dodge moves that can't be parried","Combat","Combat","Left",true)
 option("RespondToTells","Answer attack tells (dodge / jump / block)","Combat","Tells","Left",true)
 option("TellDelayMs","Tell response delay if unlearned (ms)","Combat","Tells","Left",300,0,1000,10)
@@ -447,7 +447,10 @@ local lastPress=0
 local holdUntil=0
 local function pressBlock(reason,hold)
     local now=os.clock()
-    hold=math.max(hold or 0,(V.HoldMs or 180)/1000)
+    -- Hits land up to ~120 ms off their usual time; letting go before the
+    -- hit turns a parry into a clean hit. Hold at least 0.45 s (the parry
+    -- window is 0.4 s; past it the hold is a normal block).
+    hold=math.max(hold or 0,(V.HoldMs or 450)/1000,0.45)
     if now-lastPress<0.25 then
         -- Already pressed for an overlapping attack: just keep blocking longer.
         holdUntil=math.max(holdUntil,now+hold)
