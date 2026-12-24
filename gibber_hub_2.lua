@@ -1,5 +1,5 @@
--- GIBBER HUB 2 v1.7 for universe 10517010270 (place 105979395375371). Potassium.
-local HUB_VERSION="1.7"
+-- GIBBER HUB 2 v1.8 for universe 10517010270 (place 105979395375371). Potassium.
+local HUB_VERSION="1.8"
 if game.GameId~=10517010270 then warn("GIBBER HUB: wrong game") return end
 if not game:IsLoaded() then game.Loaded:Wait() end
 local hubGlobal=getgenv()
@@ -189,7 +189,8 @@ local V=settings and settings.Values or {}
 
 local controller={Running=true,Conns={},Watched={},Learned={},Pending={},Stats={Parries=0,Learned=0}}
 genv.__GibberHub2Combat=controller
-local LEARN_FILE="gibber_hub_learned_10517010270_v3.json" -- v1/v2 samples were biased by ping
+local LEARN_FILE="gibber_hub_learned_10517010270_v4.json" -- v3 samples were credited to the wrong swing
+local OLD_LEARN_FILE="gibber_hub_learned_10517010270_v3.json"
 
 local function conn(c) controller.Conns[#controller.Conns+1]=c;return c end
 local function log(...) if V.Debug then print("[GibberHub]",...) end end
@@ -222,7 +223,9 @@ local function kindOf(path)
     -- Mobs use Hit1/Hit2 for being hit; players' weapon Combat uses M1_1 etc.
     if last:match("^hit%d*$") then return nil end
     -- Being hit / grabbed, idling, or faking an attack is never parried.
-    for _,w in ipairs({"victim","feint","idle"}) do if last:find(w,1,true) then return nil end end
+    for _,w in ipairs({"victim","feint","idle","deflect","parry","block","guard","dodge","evade","roll","dash"}) do
+        if last:find(w,1,true) then return nil end
+    end
     local function as(w)
         if w=="critical" or w=="heavy" then return "Critical" end
         return path:lower():find("mob") and "Mob" or "M1"
@@ -306,18 +309,35 @@ function controller:SaveLearning()
     if type(writefile)~="function" then return end
     local out={}
     for id,e in pairs(self.Learned) do
-        out[id]={Name=e.Name,Samples=e.Samples,Markers=e.Markers,MarkersFrom=e.MarkersFrom}
+        out[id]={Name=e.Name,Samples=e.Samples,Markers=e.Markers,MarkersFrom=e.MarkersFrom,Reach=e.Reach}
     end
-    pcall(writefile,LEARN_FILE,HttpService:JSONEncode({version=3,attacks=out}))
+    pcall(writefile,LEARN_FILE,HttpService:JSONEncode({version=4,attacks=out,markerOffsets=self.MarkerOffsets}))
 end
+controller.MarkerOffsets={}
 pcall(function()
-    if type(isfile)=="function" and isfile(LEARN_FILE) then
-        local data=HttpService:JSONDecode(readfile(LEARN_FILE))
+    if type(isfile)~="function" then return end
+    local file,old=LEARN_FILE,false
+    if not isfile(LEARN_FILE) then
+        if not isfile(OLD_LEARN_FILE) then return end
+        file,old=OLD_LEARN_FILE,true
+    end
+    do
+        local data=HttpService:JSONDecode(readfile(file))
+        if old then -- keep the Hit markers, throw away the polluted samples
+            for _,e in pairs(data.attacks or {}) do if type(e)=="table" then e.Samples={} end end
+        end
+        if type(data.markerOffsets)=="table" then
+            for _,x in ipairs(data.markerOffsets) do if type(x)=="number" and math.abs(x)<0.3 then table.insert(controller.MarkerOffsets,x) end end
+        end
         for id,e in pairs(data.attacks or {}) do
             if type(e)=="table" then
                 local entry={Name=e.Name,Samples={},MarkersFrom=e.MarkersFrom}
                 for _,x in ipairs(type(e.Samples)=="table" and e.Samples or {}) do
                     if type(x)=="number" and x>0 and x<6 then table.insert(entry.Samples,x) end
+                end
+                if type(e.Reach)=="table" then
+                    entry.Reach={}
+                    for _,x in ipairs(e.Reach) do if type(x)=="number" and x>0 and x<60 then table.insert(entry.Reach,x) end end
                 end
                 if type(e.Markers)=="table" then
                     entry.Markers={}
@@ -330,7 +350,7 @@ pcall(function()
 end)
 local dirty=false
 local function addSample(id,name,seconds,source)
-    if not V.LearningEnabled or seconds<=0.02 or seconds>=6 then return end
+    if not V.LearningEnabled or seconds<0.12 or seconds>=6 then return end
     local e=controller.Learned[id] or {Name=name,Samples={}}
     controller.Learned[id]=e
     table.insert(e.Samples,seconds)
@@ -488,7 +508,17 @@ local function impactsFor(id,track)
     local e=controller.Learned[id]
     -- 1) measured from real hits, 2) the animation's Hit markers, 3) a guess
     if e and e.Impacts and V.UseLearnedTimings~=false then return e.Impacts,"learned" end
-    if e and e.Markers and #e.Markers>0 then return e.Markers,"marker" end
+    if e and e.Markers and #e.Markers>0 then
+        -- The server lands the hit a little after the Hit marker; learn by how much.
+        local off=0.025
+        local o=controller.MarkerOffsets
+        if #o>=3 then
+            local c=table.clone(o);table.sort(c);off=c[math.floor((#c+1)/2)]
+        end
+        local out={}
+        for i,x in ipairs(e.Markers) do out[i]=x+off end
+        return out,"marker"
+    end
     local k=Known[id]
     if not V.UseDefaultTimings or not k then return nil end
     local f=DEFAULT_FRACTION[k.Kind];if not f then return nil end
@@ -556,7 +586,7 @@ local function flushLog()
         pcall(writefile,PARRY_LOG,old..chunk)
     end
 end
-local PARRIED={Parry=true,ParryImpact=true,Deflect=true}
+local PARRIED={Parry=true,ParryImpact=true}
 local BLOCKED={Block=true,BluntBlock=true}
 local BROKEN={GuardBreak=true,BlockBreak=true}
 local function animsOf(attacker,now)
@@ -575,12 +605,25 @@ end
 -- Called for every hit / block / parry effect where I am the victim.
 local function logOutcome(method,attacker)
     local now=os.clock()
+    if method=="Deflect" then
+        plog(("note %s deflected my attack"):format(attacker and attacker.Name or "?"))
+        return
+    end
     local kind=PARRIED[method] and "PARRY" or BLOCKED[method] and "BLOCK" or BROKEN[method] and "GUARDBREAK" or "HIT"
-    local rec
+    -- The attack this hit belongs to: the tracked swing whose predicted
+    -- impact is closest to now (a combo's next swing often starts first).
+    local rec,best
     for i=#attacksOnMe,1,-1 do
         local r=attacksOnMe[i]
-        if now-r.Start<5 and (attacker==nil or r.Model==attacker) then rec=r;break end
+        if now-r.Start<5 and (attacker==nil or r.Model==attacker) then
+            local speed=math.max(r.Track.Speed,0.05)
+            for _,x in ipairs(r.Impacts) do
+                local d=math.abs(now-(r.Start+x/speed))
+                if not best or d<best then best,rec=d,r end
+            end
+        end
     end
+    if rec and best>0.8 then rec=nil end
     if rec and rec.LastAt and now-rec.LastAt<0.08 then return end -- one hit sends several effects
     tally[kind]+=1
     local tag=kind=="PARRY" and "ok  " or "MISS"
@@ -600,6 +643,22 @@ local function logOutcome(method,attacker)
         for i,x in ipairs(rec.Impacts) do if math.abs(x-actual)<math.abs(predicted-actual) then predicted,pi=x,i end end
     end
     local predErr=actual and (actual-predicted)/speed
+    if actual and actual>=0.12 and tr.IsPlaying then
+        addSample(rec.Id,rec.Name,actual,"hit on me")
+        local e=controller.Learned[rec.Id]
+        local r=rootOf(rec.Model);local me=rootOf(myChar())
+        if e and r and me then
+            e.Reach=e.Reach or {}
+            table.insert(e.Reach,(r.Position-me.Position).Magnitude)
+            while #e.Reach>20 do table.remove(e.Reach,1) end
+        end
+        if rec.Src=="marker" and e and e.Markers and e.Markers[pi] then
+            local o=controller.MarkerOffsets
+            o[#o+1]=actual-e.Markers[pi]
+            while #o>40 do table.remove(o,1) end
+        end
+        rec.Learned=true
+    end
     local parts={("%s %s by %s: %s [%s]  timing from %s"):format(tag,method,rec.Who,rec.Name,rec.Id,rec.Src)}
     parts[#parts+1]=("predicted hit %d/%d at %s ms, landed at %s ms (%s)"):format(pi,#rec.Impacts,ms(predicted),actual and ms(actual) or "?",
         predErr and (predErr>0 and ("+"..ms(predErr).." ms later than predicted") or (ms(-predErr).." ms earlier than predicted")) or "animation already stopped")
@@ -609,6 +668,7 @@ local function logOutcome(method,attacker)
         -- the press reaches the server ping/2 after sending; the hit happened
         -- on the server ping/2 before its effect arrived here.
         local gap=(now-rec.PressAt)-rec.Ping
+        parts[#parts+1]=("attacker was %s studs away at the press"):format(rec.PressDist and ("%.1f"):format(rec.PressDist) or "?")
         parts[#parts+1]=("pressed %s ms before this hit arrived (%s at %s ms into the animation)%s; on the server the press landed ~%s ms %s the hit; ping %s ms, lead %s ms, frame %s ms"):format(
             ms(now-rec.PressAt),rec.Merged and "joined an earlier press" or "press",ms(rec.PressPos),
             rec.SincePrev and rec.SincePrev<1.6 and (", previous press "..ms(rec.SincePrev).." ms earlier") or "",
@@ -630,8 +690,9 @@ local function logOutcome(method,attacker)
     end
     if why then parts[#parts+1]="WHY: "..why end
     plog(table.concat(parts,"\n      "))
+    return rec.Learned==true
 end
-controller.LogOutcome=logOutcome
+controller.LogOutcome=function(...) logOutcome(...) end
 task.spawn(function()
     local lastTally=""
     local nextSummary=os.clock()+60
@@ -646,8 +707,8 @@ task.spawn(function()
             if over then
                 if r.PressAt and r.Outcomes==0 and not r.Merged then
                     tally.WASTED+=1
-                    plog(("note pressed for %s by %s [%s, timing from %s] but no hit reached me (feint, whiff or aimed at someone else)%s"):format(
-                        r.Name,r.Who,r.Id,r.Src,r.StoppedEarly and ("; the animation stopped at "..ms(r.StoppedEarly).." ms") or ""))
+                    plog(("note pressed for %s by %s [%s, timing from %s, %s studs away] but no hit reached me (feint, whiff or aimed at someone else)%s"):format(
+                        r.Name,r.Who,r.Id,r.Src,r.PressDist and ("%.1f"):format(r.PressDist) or "?",r.StoppedEarly and ("; the animation stopped at "..ms(r.StoppedEarly).." ms") or ""))
                 end
                 table.remove(attacksOnMe,i)
             end
@@ -679,14 +740,9 @@ local function noteImpact(victim,attacker,source)
         end
     end
     if #candidates==0 then return end
-    if #candidates>1 then
-        -- Keep only the newest animation per attacker; if two attackers remain,
-        -- it's ambiguous and not worth a wrong sample.
-        table.sort(candidates,function(x,y) return x.Start>y.Start end)
-        local first=candidates[1]
-        for i=2,#candidates do if candidates[i].Model~=first.Model then return end end
-        candidates={first}
-    end
+    -- Two swings in play (a combo's next swing, or two attackers): the hit
+    -- can't be credited safely, so it isn't used.
+    if #candidates>1 then return end
     local a=candidates[1]
     addSample(a.Id,a.Name,a.Track.TimePosition-frameDt*0.5*math.max(a.Track.Speed,0.05),source)
 end
@@ -758,7 +814,17 @@ local function onAnimation(model,track)
             local remaining=(impacts[index]-track.TimePosition)/speed
             -- Press on the frame closest to the ideal moment, not the first after it.
             if remaining<=lead+frameDt*0.5 then
-                if remaining>-0.08 and threatens(model,range) and canAct()
+                -- Only spend the parry (1.5 s cooldown) when this move can actually reach me.
+                local reach=range
+                local le=controller.Learned[id]
+                if le and le.Reach and #le.Reach>=3 then
+                    local mx=0
+                    for _,x in ipairs(le.Reach) do mx=math.max(mx,x) end
+                    reach=math.min(range,mx+2)
+                end
+                local rr=rootOf(model);local mr=rootOf(myChar())
+                rec.PressDist=rr and mr and (rr.Position-mr.Position).Magnitude or nil
+                if remaining>-0.08 and threatens(model,reach) and canAct()
                     and (not needSwing or swungNear(model,entry.Start)) then
                     -- Hold through every later impact of this move.
                     local last=impacts[#impacts]
@@ -769,7 +835,7 @@ local function onAnimation(model,track)
                     return
                 end
                 if remaining<=-0.08 then rec.Skip=("the script only checked %s ms after the press time (game frame lag)"):format(ms(-remaining))
-                elseif not threatens(model,range) then rec.Skip="at press time the attacker was out of parry range or not facing me"
+                elseif not threatens(model,reach) then rec.Skip=("at press time the attacker was out of reach (%.1f studs, reach %.1f) or not facing me"):format(rec.PressDist or -1,reach)
                 elseif not canAct() then rec.Skip="at press time I couldn't act (knocked / ragdolled / carried)"
                 else rec.Skip="unlisted move without the server's swing signal, so it wasn't trusted" end
                 index+=1
@@ -837,8 +903,13 @@ local function onEffect(method,...)
     elseif IMPACT[method] then
         local victim,other=...
         if isModel(victim) then
-            if victim==myChar() then pcall(logOutcome,method,isModel(other) and other or nil) end
-            noteImpact(victim,isModel(other) and other or nil,method)
+            local learned=false
+            if victim==myChar() then
+                local ok,res=pcall(logOutcome,method,isModel(other) and other or nil)
+                learned=ok and res==true
+            end
+            -- Hits on me that no tracked swing explains are learned like any other fight.
+            if not learned then noteImpact(victim,isModel(other) and other or nil,method) end
         end
     end
 end
